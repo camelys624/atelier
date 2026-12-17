@@ -12,13 +12,13 @@ export class OpenAIImageTimeoutError extends Error {
   }
 }
 
-export async function withOpenAIImageTimeout<T>(generate: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function withOpenAIImageTimeout<T>(generate: (signal: AbortSignal) => Promise<T>, manualSignal: AbortSignal): Promise<T> {
   const seconds = Math.min(settings().jobTimeoutSeconds ?? MAX_IMAGE_TIMEOUT_SECONDS, MAX_IMAGE_TIMEOUT_SECONDS)
-  const signal = AbortSignal.timeout(seconds * 1000)
-  const timeoutError = new OpenAIImageTimeoutError(seconds)
+  const signal = AbortSignal.any([manualSignal, AbortSignal.timeout(seconds * 1000)])
+  signal.throwIfAborted()
   let onAbort!: () => void
   const deadline = new Promise<never>((_, reject) => {
-    onAbort = () => reject(timeoutError)
+    onAbort = () => reject(manualSignal.aborted ? manualSignal.reason : new OpenAIImageTimeoutError(seconds))
     signal.addEventListener('abort', onAbort, { once: true })
   })
   // Free the queue slot at the deadline even if the transport or response body is slow to settle.
