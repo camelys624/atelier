@@ -444,6 +444,114 @@ describe('OpenAI API keys and model mappings', () => {
       expect(store.accounts()[0]).toMatchObject({ inflight: 0, status: 'error', fail: 1 })
     } finally { fetch.mockRestore() }
   })
+  test.each([
+    { mode: 'generation', configured: 600, limit: 240 },
+    { mode: 'edit', configured: 90, limit: 90 },
+  ])('cancels a stalled OpenAI $mode and immediately starts the next job on the same key', async ({ mode, configured, limit }) => {
+    await setup(1)
+    saveSettings({ ...defaults, jobTimeoutSeconds: configured })
+    const controller = new AbortController()
+    const timeout = spyOn(AbortSignal, 'timeout').mockReturnValueOnce(controller.signal)
+    let finishBody!: () => void
+    const stalled = new Promise<void>(resolve => { finishBody = resolve })
+    const payload = { data: [{ b64_json: png.toString('base64') }] }
+    const delayedResponse = Response.json(payload)
+    const readBody = spyOn(delayedResponse, 'json').mockImplementation(async () => { await stalled; return payload })
+    const fetch = mockFetch(async () => Response.json(payload)).mockResolvedValueOnce(delayedResponse)
+    try {
+      let first: { id: string }
+      if (mode === 'edit') {
+        const form = new FormData()
+        form.set('model', alias); form.set('prompt', 'stalled edit'); form.set('async', 'true')
+        form.append('image[]', new File([png], 'reference.png', { type: 'image/png' }))
+        const response = await handleApi(new Request('http://127.0.0.1:3080/v1/images/edits', { method: 'POST', headers: admin, body: form }))
+        expect(response.status).toBe(202)
+        first = await response.json()
+      } else first = await (await request('/v1/image-tasks', { model: alias, prompt: 'stalled generation' })).json()
+      await waitFor(() => readBody.mock.calls.length === 1)
+      const second = await (await request('/v1/image-tasks', { model: alias, prompt: 'next in queue' })).json()
+      expect(timeout.mock.calls[0]).toEqual([limit * 1000])
+      const upstreamSignal = fetch.mock.calls[0][1]?.signal
+      expect(upstreamSignal?.aborted).toBe(false)
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(getTask(second.id)?.status).toBe('queued')
+
+      controller.abort()
+      expect(upstreamSignal?.aborted).toBe(true)
+      await done(second.id)
+      expect(getTask(second.id)?.status).toBe('success')
+      expect(getTask(first.id)?.status).toBe('error')
+      const image = taskImages(first.id)[0]
+      expect(image).toMatchObject({ status: 'error', attempts: 1, local_path: null })
+      expect(image.error).toContain(`超过 ${limit} 秒，已取消本次请求`)
+      expect(store.accounts()[0]).toMatchObject({ inflight: 0, cooldown_until: 0, success: 1, fail: 1 })
+      expect(fetch).toHaveBeenCalledTimes(2)
+
+      finishBody()
+      await waitFor(() => readdirSync(join(temporary, 'spool')).every(file => !file.startsWith(image.id)))
+      expect(taskImages(first.id)[0]).toEqual(image)
+    } finally {
+      controller.abort()
+      finishBody()
+      fetch.mockRestore()
+      readBody.mockRestore()
+      timeout.mockRestore()
+    }
+  })
+  test('force-cancels selected jobs in a full queue and keeps completed and unselected images', async () => {
+    await setup(1)
+    saveSettings({ ...defaults, queueLimit: 10 })
+    const { key } = await (await request('/api/keys', { name: 'business' })).json()
+    const business = { Authorization: `Bearer ${key}` }
+    let releaseOld!: () => void, releaseNext!: () => void
+    const oldWait = new Promise<void>(resolve => { releaseOld = resolve })
+    const nextWait = new Promise<void>(resolve => { releaseNext = resolve })
+    const payload = { data: [{ b64_json: png.toString('base64') }] }
+    let blockedSignal: AbortSignal | null | undefined, mixedCalls = 0
+    const fetch = mockFetch(async (_url, init) => {
+      const { prompt } = JSON.parse(String(init?.body))
+      if (prompt === 'mixed' && ++mixedCalls === 2) { blockedSignal = init?.signal; await oldWait }
+      if (prompt === 'keep') await nextWait
+      return Response.json(payload)
+    })
+    try {
+      const mixed = await (await request('/v1/image-tasks', { model: alias, prompt: 'mixed', n: 3 }, business)).json()
+      await waitFor(() => !!blockedSignal)
+      expect(taskImages(mixed.id).map(image => image.status)).toEqual(['success', 'generating', 'queued'])
+      const queued = await (await request('/v1/image-tasks', { model: alias, prompt: 'discard', n: 7 })).json()
+      const keep = await (await request('/v1/image-tasks', { model: alias, prompt: 'keep' })).json()
+      const fresh = { model: alias, prompt: 'fresh' }
+      expect((await request('/v1/image-tasks', fresh)).status).toBe(400)
+      const missing = store.id('task'), ids = { task_ids: [mixed.id, queued.id, mixed.id, missing] }
+      expect((await request('/api/tasks/force-cancel', ids, business)).status).toBe(403)
+      expect((await request('/api/tasks/force-cancel', { task_ids: [mixed.id, 'bad-id'] })).status).toBe(400)
+      expect(getTask(mixed.id)?.status).toBe('running')
+
+      const cancelled = await request('/api/tasks/force-cancel', ids)
+      expect(cancelled.status).toBe(200)
+      expect(await cancelled.json()).toEqual({ cancelled: [mixed.id, queued.id], skipped: [missing] })
+      expect(blockedSignal?.aborted).toBe(true)
+      expect(getTask(mixed.id)?.status).toBe('cancelled')
+      expect(taskImages(mixed.id).map(image => image.status)).toEqual(['success', 'cancelled', 'cancelled'])
+      expect(await Bun.file(taskImages(mixed.id)[0].local_path!).exists()).toBe(true)
+      expect(taskImages(queued.id).every(image => image.status === 'cancelled')).toBe(true)
+      expect(getTask(keep.id)?.status).toBe('running')
+      expect((await (await request('/api/tasks/force-cancel', ids)).json()).cancelled).toEqual([])
+      const accepted = await request('/v1/image-tasks', fresh)
+      expect(accepted.status).toBe(202)
+      const job = await accepted.json()
+      expect(getTask(job.id)?.status).toBe('queued')
+
+      releaseOld()
+      await Bun.sleep(25)
+      expect(store.accounts()[0]).toMatchObject({ inflight: 1, fail: 0, success: 1 })
+      expect(taskImages(mixed.id).map(image => image.status)).toEqual(['success', 'cancelled', 'cancelled'])
+      releaseNext()
+      await done(job.id)
+      expect(getTask(job.id)?.status).toBe('success')
+      expect(fetch).toHaveBeenCalledTimes(4)
+    } finally { releaseOld(); releaseNext(); fetch.mockRestore() }
+  })
   test('a disconnected edit reports an uncertain result, removes upload artifacts and never replays the request', async () => {
     await setup(1)
     const reference = Buffer.concat([png, Buffer.alloc(1024 * 1024, 42)])
@@ -1085,6 +1193,39 @@ describe('durable queue and resource reservations', () => {
     expect(result.url).toContain('/media/')
     expect(await Bun.file(path).text()).toBe('previously-generated-image')
   })
+  test('drops a cancelled upload that finishes late and preserves the cancelled task state', async () => {
+    const submitted = task('admin', 1), [image] = taskImages(submitted.id), path = join(temporary, 'cancelled-upload.png')
+    writeFileSync(path, 'previously-generated-image')
+    db.run("UPDATE images SET status='uploading',local_path=?,mime='image/png',attempts=1 WHERE id=?", [path, image.id])
+    saveSettings({ ...defaults, storage: 'oss', publicBaseUrl: 'https://images.example', oss: { ...defaults.oss, region: 'oss-cn-hangzhou', bucket: 'test-bucket', accessKeyId: 'test-only-access-key', accessKeySecret: 'test-only-secret' } })
+    let completeUpload!: () => void
+    const uploading = new Promise<void>(resolve => { completeUpload = resolve })
+    const put = spyOn(OSS.prototype, 'put').mockImplementation(async () => { await uploading; return {} as Awaited<ReturnType<OSS['put']>> })
+    const discard = spyOn(OSS.prototype, 'delete').mockResolvedValue({} as Awaited<ReturnType<OSS['delete']>>)
+    try {
+      void scheduler.pump()
+      await waitFor(() => put.mock.calls.length === 1)
+      const response = await request('/api/tasks/force-cancel', { task_ids: [submitted.id] })
+      expect(await response.json()).toEqual({ cancelled: [submitted.id], skipped: [] })
+      expect(taskImages(submitted.id)[0]).toMatchObject({ status: 'cancelled', local_path: null, url: null, object_key: null })
+      completeUpload()
+      await waitFor(() => !existsSync(path))
+      expect(discard).toHaveBeenCalledWith(put.mock.calls[0][0])
+      expect(getTask(submitted.id)?.status).toBe('cancelled')
+      expect(taskImages(submitted.id)[0].status).toBe('cancelled')
+    } finally { completeUpload(); put.mockRestore(); discard.mockRestore() }
+  })
+  test('includes work older than the recent task list so it can be selected for cancellation', async () => {
+    const older = task('admin', 1)
+    const recent = db.query('INSERT INTO tasks(id,owner,fingerprint,prompt,model,n,status,created,updated) VALUES(?,?,?,?,?,1,\'success\',?,?)')
+    const now = older.created + 1
+    for (let index = 0; index < 100; index++) recent.run(store.id('task'), 'admin', 'completed', 'completed', older.model, now, now)
+    const snapshot = await (await request('/api/bootstrap')).json()
+    expect(snapshot.tasks).toHaveLength(100)
+    expect(snapshot.olderActiveTasks).toEqual([expect.objectContaining({ id: older.id, forceCancellable: true })])
+    await request('/api/tasks/force-cancel', { task_ids: [older.id] })
+    expect((await (await request('/api/bootstrap')).json()).olderActiveTasks).toEqual([])
+  })
   test('runs a clearly labeled seven-image demo end to end', async () => {
     const response = await request('/api/tasks', { prompt: 'Test local demonstration', n: 7, demo: true })
     expect(response.status).toBe(202)
@@ -1287,6 +1428,47 @@ describe('adapter worker pool', () => {
       expect(await Bun.file(done.local_path!).text()).toBe('fresh')
       await keepAlive
     }))
+  test.each([false, true])('force-cancels a pooled adapter attempt with timedOut=%p without releasing the next attempt’s slot', timedOut => {
+    const files = ['old', 'next', 'anchor'].map(name => join(temporary, `${timedOut}-${name}-release`))
+    const [oldRelease, nextRelease, anchorRelease] = files
+    const handler = `const releases = ${JSON.stringify({ old: oldRelease, next: nextRelease, anchor: anchorRelease })};
+      const path = releases[p.prompt];
+      while (path && !await Bun.file(path).exists()) await Bun.sleep(20);
+      if (p.output) await Bun.write(p.output, "image");
+      return { ok: true, mime: "image/png", bytes: 5 };`
+    return withAdapter(handler, { ADAPTER_WORKERS: '1', ADAPTER_TIMEOUT_GRACE_MS: '100' }, async () => {
+      account('slot', 10, 1)
+      if (timedOut) saveSettings({ ...defaults, jobTimeoutSeconds: 0 })
+      const anchor = bridge({ prompt: 'anchor' }, 60)
+      const submit = (prompt: string) => scheduler.submitTask({ owner: 'admin', prompt, model: 'gpt-image-2', n: 1, refs: [] })
+      const old = submit('old'), [oldImage] = taskImages(old.id)
+      const next = submit('next')
+      try {
+        void scheduler.pump()
+        await waitFor(() => adapterStats().workers.some(worker => worker.pending === 2))
+        if (timedOut) await waitFor(() => getTask(old.id)?.status === 'error')
+        else expect(getTask(old.id)?.status).toBe('running')
+        expect(store.getAccount('slot')?.inflight).toBe(1)
+        saveSettings(defaults)
+        expect(scheduler.forceCancelTasks([old.id]).cancelled).toEqual([old.id])
+        await waitFor(() => getTask(next.id)?.status === 'running')
+        expect(store.getAccount('slot')).toMatchObject({ inflight: 1, cooldown_until: 0 })
+        expect(adapterStats().workers.some(worker => worker.draining)).toBe(true)
+        await Bun.write(oldRelease, 'release')
+        await waitFor(() => adapterStats().workers.some(worker => worker.draining && worker.pending === 1))
+        await Bun.sleep(25)
+        expect(store.getAccount('slot')?.inflight).toBe(1)
+        expect(taskImages(old.id)[0]).toMatchObject({ status: 'cancelled', local_path: null })
+        expect(existsSync(join(temporary, 'spool', `${oldImage.id}.1.png`))).toBe(false)
+        await Bun.write(nextRelease, 'release')
+        await waitFor(() => getTask(next.id)?.status === 'success')
+        expect(store.getAccount('slot')?.inflight).toBe(0)
+      } finally {
+        await Promise.all(files.map(path => Bun.write(path, 'release')))
+        await anchor
+      }
+    })
+  })
   test('ADAPTER_POOL=0 starts one process per request', () => withAdapter(echo, { ADAPTER_POOL: '0' }, async () => {
     const [a, b] = await Promise.all([bridge({ delay: 50 }, 60), bridge({ delay: 50 }, 60)])
     expect(a.pid).not.toBe(b.pid)

@@ -17,7 +17,7 @@ const pythonEnv = () => ({ ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONU
 
 // Each Python process costs ~50 MB before doing any work, and a request mostly waits on upstream.
 // A few long-lived workers run requests on threads instead; ADAPTER_POOL=0 restores one process per request.
-type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; payload: Record<string, unknown>; abandoned?: () => void }
+type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; cleanup: () => void; payload: Record<string, unknown>; abandoned?: () => void }
 type Worker = { child: Bun.Subprocess<'pipe', 'pipe', 'ignore'>; pending: Map<number, Pending>; draining: boolean }
 const workers = new Set<Worker>()
 let nextRequest = 0
@@ -54,7 +54,7 @@ function startWorker() {
         try { message = JSON.parse(line) } catch { continue }
         const request = worker.pending.get(message.id)
         if (!request) continue
-        worker.pending.delete(message.id); clearTimeout(request.timer)
+        worker.pending.delete(message.id); request.cleanup()
         if (request.abandoned) settleLate(request, message); else request.resolve(message)
       }
       retire(worker)
@@ -62,7 +62,7 @@ function startWorker() {
   })().catch(() => {}).finally(() => {
     // stdout closes when the process exits: fail whatever it still owed.
     workers.delete(worker)
-    for (const request of worker.pending.values()) { clearTimeout(request.timer); if (request.abandoned) request.abandoned(); else request.reject(new Error(EXITED)) }
+    for (const request of worker.pending.values()) { request.cleanup(); if (request.abandoned) request.abandoned(); else request.reject(new Error(EXITED)) }
     worker.pending.clear()
   })
   return worker
@@ -76,37 +76,45 @@ function pickWorker() {
   }
   return best && (!best.pending.size || live >= maxWorkers()) ? best : startWorker()
 }
-function pooled(payload: Record<string, unknown>, timeoutSeconds: number): Promise<any> {
+function pooled(payload: Record<string, unknown>, timeoutSeconds: number, signal?: AbortSignal): Promise<any> {
   const worker = pickWorker(), id = ++nextRequest
   return new Promise((resolve, reject) => {
-    const request: Pending = { resolve, reject, payload, timer: setTimeout(() => {
-      // A Python thread cannot be cancelled. Keep tracking the request so callers can hold its resources until it really ends,
-      // and stop routing work to this process so it is recycled as soon as its other requests finish.
+    const abandon = (message: string) => {
+      request.cleanup()
+      // Drain this worker so it can be retired without interrupting unrelated requests.
       const settled = new Promise<void>(done => { request.abandoned = done })
       worker.draining = true
-      reject(new AdapterTimeoutError(`生成超过 ${timeoutSeconds} 秒未返回结果，已判为失败；上游可能仍在处理，结束前不能重试`, settled))
+      reject(new AdapterTimeoutError(message, settled))
       retire(worker)
-    }, timeoutSeconds * 1000 + graceMs()) }
+    }
+    const abort = () => abandon('已强制取消生图请求')
+    const timer = setTimeout(() => abandon(`生成超过 ${timeoutSeconds} 秒未返回结果，已判为失败；上游可能仍在处理，结束前不能重试`), timeoutSeconds * 1000 + graceMs())
+    const request: Pending = { resolve, reject, payload, cleanup: () => { clearTimeout(timer); signal?.removeEventListener('abort', abort) } }
     worker.pending.set(id, request)
+    signal?.addEventListener('abort', abort, { once: true })
     try { worker.child.stdin.write(JSON.stringify({ id, payload }) + '\n'); void worker.child.stdin.flush() }
-    catch { worker.pending.delete(id); clearTimeout(request.timer); reject(new Error(EXITED)) }
+    catch { worker.pending.delete(id); request.cleanup(); reject(new Error(EXITED)) }
   })
 }
-async function spawned(payload: Record<string, unknown>, timeoutSeconds: number) {
+async function spawned(payload: Record<string, unknown>, timeoutSeconds: number, signal?: AbortSignal) {
   const child = Bun.spawn(command(), { stdin: new Blob([JSON.stringify(payload)]), stdout: 'pipe', stderr: 'ignore', env: pythonEnv() })
-  const timer = setTimeout(() => child.kill('SIGKILL'), timeoutSeconds * 1000 + graceMs())
+  const kill = () => child.kill('SIGKILL')
+  const timer = setTimeout(kill, timeoutSeconds * 1000 + graceMs())
+  signal?.addEventListener('abort', kill, { once: true })
   children.add(child)
   try {
     const [raw] = await Promise.all([new Response(child.stdout).text(), child.exited])
     try { return JSON.parse(raw) } catch { throw new Error(NO_RESULT) }
-  } finally { clearTimeout(timer); children.delete(child) }
+  } finally { clearTimeout(timer); signal?.removeEventListener('abort', kill); children.delete(child) }
 }
 
-export async function bridge(payload: Record<string, unknown>, timeoutSeconds = settings().jobTimeoutSeconds): Promise<any> {
+export async function bridge(payload: Record<string, unknown>, timeoutSeconds = settings().jobTimeoutSeconds, signal?: AbortSignal): Promise<any> {
+  signal?.throwIfAborted()
   if (typeof payload.accountId === 'string' && payload.account && payload.action !== 'renew') {
     payload = { ...payload, account: await preparedCredentials(payload.accountId) }
   }
-  const result = process.env.ADAPTER_POOL === '0' ? await spawned(payload, timeoutSeconds) : await pooled(payload, timeoutSeconds)
+  signal?.throwIfAborted()
+  const result = process.env.ADAPTER_POOL === '0' ? await spawned(payload, timeoutSeconds, signal) : await pooled(payload, timeoutSeconds, signal)
   if (typeof payload.accountId === 'string') {
     const accepted = updateCredentials(payload.accountId, result.credentials, payload.account)
     if (payload.action === 'refresh' && accepted === false) throw new AccountCredentialsChangedError()
@@ -182,12 +190,12 @@ export async function refreshAccount(accountId: string): Promise<void> {
 export function safeError(error: unknown) {
   return String(error instanceof Error ? error.message : error).replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').replace(/eyJ[A-Za-z0-9_.-]{30,}/g, '[redacted]').replace(/https?:\/\/[^\s]+/g, '[upstream]').slice(0, 350)
 }
-export async function generateImage(account: Account, request: { prompt: string; model: string; size: string; quality: string; images: string[]; imageId: string; attempt: number; source: string }) {
+export async function generateImage(account: Account, request: { prompt: string; model: string; size: string; quality: string; images: string[]; imageId: string; attempt: number; source: string }, signal?: AbortSignal) {
   // Each attempt writes its own file, so a timed-out attempt that finishes late can never overwrite a retry.
   const output = resolve(dataDir, 'spool', `${request.imageId}.${request.attempt}.png`)
   const discard = () => Promise.all([output, output.replace(/\.png$/, '.part')].map(path => unlink(path).catch(() => {})))
   try {
-    const result = await bridge({ action: 'generate', accountId: account.id, account: credentials(account), source: request.source, prompt: request.prompt, model: request.model, responses_model: modelConfiguration().responsesModel, size: request.size, quality: request.quality, images: request.images, output, timeout: settings().jobTimeoutSeconds })
+    const result = await bridge({ action: 'generate', accountId: account.id, account: credentials(account), source: request.source, prompt: request.prompt, model: request.model, responses_model: modelConfiguration().responsesModel, size: request.size, quality: request.quality, images: request.images, output, timeout: settings().jobTimeoutSeconds }, undefined, signal)
     return { path: output, mime: result.mime || 'image/png', bytes: result.bytes }
   } catch (error) {
     void (error instanceof AdapterTimeoutError ? error.settled.then(discard) : discard())

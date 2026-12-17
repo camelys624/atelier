@@ -23,13 +23,18 @@ export async function validateImageUrl(value: string) {
   if (!addresses.length || addresses.some(a => privateAddress(a.address))) throw new Error('参考图地址不能指向私有网络')
   return url
 }
-export async function fetchReference(value: string, target: string) {
+export async function fetchReference(value: string, target: string, parentSignal?: AbortSignal) {
   return withImageTransfer(async () => {
+    parentSignal?.throwIfAborted()
     const url = await validateImageUrl(value)
-    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(30_000) })
+    const timeout = AbortSignal.timeout(30_000)
+    const signal = parentSignal ? AbortSignal.any([parentSignal, timeout]) : timeout
+    signal.throwIfAborted()
+    const response = await fetch(url, { redirect: 'error', signal })
     let file: Awaited<ReturnType<typeof open>> | undefined, reader: ReadableStreamDefaultReader<Uint8Array> | undefined
     let size = 0, complete = false
     try {
+      signal.throwIfAborted()
       if (!response.ok) throw new Error(`读取参考图失败（HTTP ${response.status}）`)
       const type = response.headers.get('content-type')?.split(';')[0] || ''
       if (!['image/png', 'image/jpeg', 'image/webp'].includes(type)) throw new Error('参考图仅支持 PNG、JPEG、WebP')
@@ -40,6 +45,7 @@ export async function fetchReference(value: string, target: string) {
       file = await open(target, 'wx', 0o600)
       while (true) {
         const { done, value: chunk } = await reader.read()
+        signal.throwIfAborted()
         if (done) break
         size += chunk.length
         if (size > max) throw new Error('单张参考图不能超过 10 MB')

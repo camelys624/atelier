@@ -5,7 +5,7 @@ import { Button } from '../ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../ui/dialog'
 import { api, type ImageResult, type Task } from '@/lib/client'
 import { formatDuration, imageTiming, taskTiming } from '@/lib/timing'
-import { ConfirmDialog, Status, copy, statuses, time, type Action } from './shared'
+import { ConfirmDialog, ForceCancelDialog, Status, copy, statuses, time, type Action } from './shared'
 
 function Lightbox({ images, index, onIndex }: { images: ImageResult[]; index: number | null; onIndex: (value: number | null) => void }) {
   const image = index === null ? null : images[index]
@@ -35,11 +35,12 @@ function Lightbox({ images, index, onIndex }: { images: ImageResult[]; index: nu
   </Primitive.Root>
 }
 
-export function TaskDetail({ id, listed, open, onOpenChange, action, now }: { id: string | undefined; listed?: Task; now: number; open: boolean; onOpenChange: (value: boolean) => void; action: Action }) {
+export function TaskDetail({ id, listed, open, onOpenChange, action, now, forceCancel }: { id: string | undefined; listed?: Task; now: number; open: boolean; onOpenChange: (value: boolean) => void; action: Action; forceCancel: (ids: string[]) => Promise<boolean> }) {
   const [fetched, setFetched] = useState<Task | null>(null), [missing, setMissing] = useState(false)
   const [viewing, setViewing] = useState<number | null>(null), [confirmCancel, setConfirmCancel] = useState(false)
-  useEffect(() => { setViewing(null); setFetched(null); setMissing(false) }, [id])
-  // Tasks older than the 100 listed in the snapshot are loaded by id, refreshed on each poll.
+  const [confirmForce, setConfirmForce] = useState(false)
+  useEffect(() => { setViewing(null); setFetched(null); setMissing(false); setConfirmCancel(false); setConfirmForce(false) }, [id])
+  // Older finished tasks are loaded by id and refreshed on each poll.
   useEffect(() => {
     if (!open || !id || listed) return
     let disposed = false
@@ -64,8 +65,9 @@ export function TaskDetail({ id, listed, open, onOpenChange, action, now }: { id
           <span className="flex items-center gap-1.5" title="从提交到结束，包含排队等待"><Clock3 size={13} />总耗时 <span className="tabular-nums text-foreground">{formatDuration(taskTiming(task, now).total)}</span></span>
         </div>
         <div className="flex flex-wrap gap-2">
-          {task.failed > 0 && <Button size="sm" variant="outline" onClick={() => action(`/api/tasks/${task.id}/retry`, {}, undefined, '失败图片已重新排队；已有结果仅重传')}><RefreshCw />重试失败图片</Button>}
-          {['queued', 'running'].includes(task.status) && <Button size="sm" variant="ghost" onClick={() => setConfirmCancel(true)}><X />取消排队</Button>}
+          {task.failed > 0 && task.status !== 'cancelled' && <Button size="sm" variant="outline" onClick={() => action(`/api/tasks/${task.id}/retry`, {}, undefined, '失败图片已重新排队；已有结果仅重传')}><RefreshCw />重试失败图片</Button>}
+          {task.images.some(image => image.status === 'queued') && <Button size="sm" variant="ghost" onClick={() => setConfirmCancel(true)}><X />取消排队</Button>}
+          {task.forceCancellable && <Button size="sm" variant="outline" onClick={() => setConfirmForce(true)}>强制取消</Button>}
           <Button size="sm" variant="outline" disabled={!task.completed} onClick={() => void copy(task.images.filter(i => i.url).map(i => i.url).join('\n'), '结果地址已复制')}><Copy />复制结果地址</Button>
         </div>
       </div>
@@ -93,6 +95,7 @@ export function TaskDetail({ id, listed, open, onOpenChange, action, now }: { id
       </div>
       <Lightbox images={viewable} index={viewing} onIndex={setViewing} />
       <ConfirmDialog open={confirmCancel} onOpenChange={setConfirmCancel} title="取消排队中的图片？" description="尚未开始的图片将被取消，且无法恢复；正在生成的图片仍会完成并保存。" confirm="取消排队" onConfirm={async () => { if (await action(`/api/tasks/${task.id}/cancel`, {}, undefined, '已取消尚未开始的图片')) setConfirmCancel(false) }} />
+      <ForceCancelDialog count={confirmForce ? 1 : 0} close={() => setConfirmForce(false)} onConfirm={async () => { if (await forceCancel([task.id])) setConfirmForce(false) }} />
     </>}
   </DialogContent></Dialog>
 }

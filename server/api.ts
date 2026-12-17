@@ -1,6 +1,6 @@
 import { db, accounts, adminKey, equal, hash, id, seal, settings, publicSettings, saveSettings, publicAccount, getAccount, getTask, publicTask, taskImages, unseal, type Task, type Settings, type ImageRow } from './store'
 import { refreshAccount, safeError } from './adapter'
-import { submitTask, taskFingerprint, retryTask, pump, baseUrl } from './scheduler'
+import { submitTask, taskFingerprint, retryTask, pump, baseUrl, forceCancelTasks, forceCancellableTaskIds, isForceCancellable } from './scheduler'
 import { imageUrl, imageBase64, testOss } from './storage'
 import { validateImageUrl } from './network'
 import { normalizeAccount, saveAccount } from './accounts'
@@ -54,7 +54,7 @@ function checkOrigin(request: Request) {
 async function serialize(task: Task) {
   const data = publicTask(task)
   for (const image of data.images) if (image.status === 'success') image.url = await imageUrl(image)
-  return data
+  return { ...data, forceCancellable: data.images.some(isForceCancellable) }
 }
 function ownedTask(taskId: string, who: Identity) {
   const task = getTask(taskId)
@@ -137,12 +137,22 @@ export async function handleApi(request: Request): Promise<Response> {
     }
     if (path === '/api/bootstrap') {
       const allAccounts = accounts(), allTasks = db.query<Task, []>('SELECT * FROM tasks ORDER BY created DESC LIMIT 100').all()
+      const recent = new Set(allTasks.map(task => task.id))
+      const olderActiveTasks = Array.from(forceCancellableTaskIds()).filter(id => !recent.has(id)).map(getTask).filter(task => task !== null).sort((a, b) => b.created - a.created)
       const keys = db.query('SELECT id,name,prefix,enabled,created,last_used FROM api_keys ORDER BY created DESC').all()
       const counts = db.query<{ status: string; count: number }, []>('SELECT status,COUNT(*) AS count FROM images GROUP BY status').all()
       const delivered = db.query<{ status: string; count: number }, []>("SELECT images.status,COUNT(*) AS count FROM images JOIN tasks ON tasks.id=images.task_id WHERE tasks.demo=0 AND images.status IN ('success','error') GROUP BY images.status").all()
       const hourly = db.query("SELECT CAST(images.finished/3600000 AS INTEGER)*3600000 AS hour,COUNT(*) AS count FROM images JOIN tasks ON tasks.id=images.task_id WHERE tasks.demo=0 AND images.status='success' AND images.finished>? GROUP BY hour ORDER BY hour").all(Date.now() - 24 * 3600_000)
       const configuredModels = modelList(true)
-      return json({ accounts: allAccounts.map(publicAccount), tasks: await Promise.all(allTasks.map(serialize)), keys, settings: publicSettings(), counts: Object.fromEntries(counts.map(r => [r.status, r.count])), delivered: Object.fromEntries(delivered.map(r => [r.status, r.count])), hourly, models: configuredModels.filter(model => model.enabled), configuredModels, responsesModel: modelConfiguration().responsesModel, serverTime: Date.now(), baseUrl: baseUrl() })
+      const [tasks, olderTasks] = await Promise.all([Promise.all(allTasks.map(serialize)), Promise.all(olderActiveTasks.map(serialize))])
+      return json({ accounts: allAccounts.map(publicAccount), tasks, olderActiveTasks: olderTasks, keys, settings: publicSettings(), counts: Object.fromEntries(counts.map(r => [r.status, r.count])), delivered: Object.fromEntries(delivered.map(r => [r.status, r.count])), hourly, models: configuredModels.filter(model => model.enabled), configuredModels, responsesModel: modelConfiguration().responsesModel, serverTime: Date.now(), baseUrl: baseUrl() })
+    }
+    if (path === '/api/tasks/force-cancel' && request.method === 'POST') {
+      const taskIds = (await body(request))?.task_ids
+      if (!Array.isArray(taskIds) || !taskIds.length || taskIds.some(id => typeof id !== 'string' || !/^task_[a-f0-9]{24}$/.test(id))) {
+        return bad('请提供至少一个有效任务 ID')
+      }
+      return json(forceCancelTasks(taskIds))
     }
     if (path === '/api/models') {
       if (request.method === 'GET') return json({ models: modelList(true), responsesModel: modelConfiguration().responsesModel })

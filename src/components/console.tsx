@@ -41,6 +41,15 @@ export function Console({ view }: { view: View }) {
   const action: Action = async (path, value, method, message = '操作已完成') => {
     try { await api(path, value, method); toast.success(message); await load(); return true } catch (error: any) { toast.error(error.message); return false }
   }
+  async function forceCancel(taskIds: string[]) {
+    try {
+      const { cancelled, skipped } = await api<{ cancelled: string[]; skipped: string[] }>('/api/tasks/force-cancel', { task_ids: taskIds })
+      if (cancelled.length) toast.success(`已强制取消 ${cancelled.length} 个任务${skipped.length ? `，跳过 ${skipped.length} 个` : ''}`)
+      else toast.info('所选任务已结束或已取消')
+      await load()
+      return true
+    } catch (error: any) { toast.error(error.message); return false }
+  }
   const taskPath = view === 'tasks' ? '/tasks' : '/'
   const openTask = (id: string) => void navigate({ to: taskPath, search: { task: id } })
   const closeTask = () => void navigate({ to: taskPath, search: {} })
@@ -80,7 +89,7 @@ export function Console({ view }: { view: View }) {
         {view === 'overview' && <Overview data={data} create={() => setCreateOpen(true)} openTask={openTask} createKey={() => setKeyOpen(true)} />}
         {view === 'accounts' && <Accounts data={data} add={() => openImport()} reauthorize={openImport} action={action} />}
         {view === 'models' && <Models models={data.configuredModels} responsesModel={data.responsesModel} action={action} />}
-        {view === 'tasks' && <Tasks data={data} create={() => setCreateOpen(true)} openTask={openTask} />}
+        {view === 'tasks' && <Tasks data={data} create={() => setCreateOpen(true)} openTask={openTask} forceCancel={forceCancel} />}
         {view === 'keys' && <Keys data={data} add={() => setKeyOpen(true)} action={action} />}
         {view === 'settings' && <SettingsForm initial={data.settings} reload={load} />}
       </div>
@@ -88,6 +97,6 @@ export function Console({ view }: { view: View }) {
     <CreateTask open={createOpen} onOpenChange={setCreateOpen} data={data} complete={async task => { await load(); openTask(task.id) }} />
     {importOpen && <ImportAccounts key={reauthorizeAccount?.id || 'new'} open onOpenChange={setImportOpen} complete={load} account={reauthorizeAccount} />}
     <CreateKey open={keyOpen} onOpenChange={setKeyOpen} complete={load} />
-    <TaskDetail now={data.serverTime} id={detail} listed={data.tasks.find(t => t.id === detail)} open={!!detail && (view === 'overview' || view === 'tasks')} onOpenChange={value => !value && closeTask()} action={action} />
+    <TaskDetail now={data.serverTime} id={detail} listed={data.tasks.find(t => t.id === detail) || data.olderActiveTasks.find(t => t.id === detail)} open={!!detail && (view === 'overview' || view === 'tasks')} onOpenChange={value => !value && closeTask()} action={action} forceCancel={forceCancel} />
   </div>
 }

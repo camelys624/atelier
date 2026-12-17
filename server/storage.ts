@@ -10,7 +10,7 @@ export function ossClient() {
   if (o.endpoint && !/^https:\/\/[A-Za-z0-9.-]+(?::443)?\/?$/.test(o.endpoint)) throw new Error('OSS Endpoint 必须是 HTTPS 域名')
   return new OSS({ region: o.region, bucket: o.bucket, accessKeyId: o.accessKeyId, accessKeySecret: o.accessKeySecret, ...(o.endpoint ? { endpoint: o.endpoint } : {}), secure: true, timeout: '60s' })
 }
-export async function persistImage(image: ImageRow, baseUrl: string) {
+export async function persistImage(image: ImageRow, baseUrl: string, signal: AbortSignal) {
   if (!image.local_path) throw new Error('本地结果文件不存在')
   const s = settings()
   if (s.storage === 'local') return { url: `${baseUrl}/media/${image.id}`, key: '' }
@@ -19,9 +19,12 @@ export async function persistImage(image: ImageRow, baseUrl: string) {
   const extension = image.mime === 'image/svg+xml' ? 'svg' : 'png'
   const key = image.object_key || `${prefix}/${new Date().toISOString().slice(0, 10)}/${image.task_id}/${image.id}.${extension}`
   // Stream from disk; never hold the whole seven-image task in Bun memory.
-  await withImageTransfer(() => client.put(key, resolve(image.local_path!), { headers: { 'Content-Type': image.mime || 'image/png' } }))
+  await withImageTransfer(() => {
+    signal.throwIfAborted()
+    return client.put(key, resolve(image.local_path!), { headers: { 'Content-Type': image.mime || 'image/png' } })
+  })
   const url = s.publicBaseUrl ? `${s.publicBaseUrl.replace(/\/$/, '')}/${key}` : await client.signatureUrl(key, { expires: s.oss.urlExpiry })
-  return { url, key }
+  return { url, key, discard: () => client.delete(key) }
 }
 export async function imageUrl(image: Pick<ImageRow, 'url' | 'object_key'>) {
   const s = settings()

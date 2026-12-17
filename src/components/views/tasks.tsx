@@ -7,58 +7,85 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../ui/dia
 import { api, modelSourceLabel, preferredModel, type Snapshot, type Task } from '@/lib/client'
 import { cn } from '@/lib/utils'
 import { formatDuration, taskTiming } from '@/lib/timing'
-import { EmptyArt, Field, Status, Tabs, short, time } from './shared'
+import { EmptyArt, Field, ForceCancelDialog, Status, Tabs, short, time } from './shared'
 
 const columns = 'grid-cols-[minmax(220px,1fr)_92px_150px_96px_84px_14px]'
-const filters = { all: () => true, active: (t: Task) => ['queued', 'running'].includes(t.status), success: (t: Task) => t.status === 'success', failed: (t: Task) => ['error', 'partial'].includes(t.status) || t.failed > 0 }
+const filters = { all: () => true, active: (t: Task) => t.forceCancellable, success: (t: Task) => t.status === 'success', failed: (t: Task) => ['error', 'partial'].includes(t.status) || t.failed > 0 }
 type Filter = keyof typeof filters
 const segment: Record<string, string> = { success: 'success', generating: 'active', uploading: 'active', error: 'error' }
+type Selection = { selected: Set<string>; toggle: (id: string) => void; toggleAll: () => void; allSelected: boolean; canSelect: boolean }
 
-export function TaskTable({ tasks, openTask, now }: { tasks: Task[]; openTask: (id: string) => void; now: number }) {
-  return <div className="overflow-x-auto"><div className="min-w-[700px]">
-    <div className={cn('table-head', columns)}><span>任务</span><span>状态</span><span>图片</span><span title="从提交到结束，包含排队等待">总耗时</span><span>创建时间</span><span /></div>
+export function TaskTable({ tasks, openTask, now, selection }: { tasks: Task[]; openTask: (id: string) => void; now: number; selection?: Selection }) {
+  const rowColumns = selection ? 'grid-cols-[20px_minmax(0,1fr)]' : 'grid-cols-1'
+  return <div className="overflow-x-auto"><div className={selection ? 'min-w-[732px]' : 'min-w-[700px]'}>
+    <div className={cn('table-head items-center', rowColumns)}>
+      {selection && <input type="checkbox" className="size-4 accent-accent" aria-label="选中当前筛选下所有可取消任务" disabled={!selection.canSelect} checked={selection.allSelected} onChange={selection.toggleAll} />}
+      <div className={cn('grid gap-3', columns)}><span>任务</span><span>状态</span><span>图片</span><span title="从提交到结束，包含排队等待">总耗时</span><span>创建时间</span><span /></div>
+    </div>
     {tasks.map(task => {
       const timing = taskTiming(task, now), cover = task.images.find(i => i.url)?.url
-      return <button key={task.id} onClick={() => openTask(task.id)} className={cn('task-row w-full text-left', columns)}>
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="flex size-[30px] shrink-0 items-center justify-center overflow-hidden rounded-[5px] bg-muted text-faint">{cover ? <img src={cover} className="size-full object-cover" alt="" loading="lazy" /> : <ImageIcon size={14} strokeWidth={1.5} />}</span>
-          <div className="min-w-0">
-            <p className="truncate text-[13px]">{task.prompt}</p>
-            <p className="truncate font-mono text-[11px] text-muted-foreground">{task.demo && <span className="mr-1.5 rounded bg-warn-soft px-1 font-sans text-warn-ink">演示</span>}{short(task.id)} · {task.model}</p>
+      return <div key={task.id} className={cn('task-row', rowColumns)}>
+        {selection && (task.forceCancellable ? <input type="checkbox" className="size-4 accent-accent" aria-label={`选中任务 ${short(task.id)}`} checked={selection.selected.has(task.id)} onChange={() => selection.toggle(task.id)} /> : <span aria-hidden />)}
+        <button type="button" onClick={() => openTask(task.id)} className={cn('grid w-full items-center gap-3 text-left', columns)}>
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex size-[30px] shrink-0 items-center justify-center overflow-hidden rounded-[5px] bg-muted text-faint">{cover ? <img src={cover} className="size-full object-cover" alt="" loading="lazy" /> : <ImageIcon size={14} strokeWidth={1.5} />}</span>
+            <div className="min-w-0">
+              <p className="truncate text-[13px]">{task.prompt}</p>
+              <p className="truncate font-mono text-[11px] text-muted-foreground">{task.demo && <span className="mr-1.5 rounded bg-warn-soft px-1 font-sans text-warn-ink">演示</span>}{short(task.id)} · {task.model}</p>
+            </div>
           </div>
-        </div>
-        <span><Status value={task.status} /></span>
-        <div className="flex items-center gap-2" title={task.failed ? `${task.failed} 张失败` : undefined}>
-          <span className="segments" aria-hidden>{task.images.map(image => <i key={image.id} className={segment[image.status] || ''} />)}</span>
-          <span className="text-xs tabular-nums text-soft">{task.completed} / {task.n}</span>
-        </div>
-        <div className="tabular-nums" title={timing.average !== null ? `单图平均 ${formatDuration(timing.average)}（按已结束图片的本次处理时间）` : '总耗时包含排队等待'}>
-          <p className="text-[13px] text-soft">{formatDuration(timing.total)}</p>
-        </div>
-        <span className="text-xs tabular-nums text-muted-foreground">{time(task.created)}</span>
-        <ChevronRight size={14} className="text-faint" />
-      </button>
+          <span><Status value={task.status} /></span>
+          <div className="flex items-center gap-2" title={task.failed ? `${task.failed} 张失败` : undefined}>
+            <span className="segments" aria-hidden>{task.images.map(image => <i key={image.id} className={segment[image.status] || ''} />)}</span>
+            <span className="text-xs tabular-nums text-soft">{task.completed} / {task.n}</span>
+          </div>
+          <div className="tabular-nums" title={timing.average !== null ? `单图平均 ${formatDuration(timing.average)}（按已结束图片的本次处理时间）` : '总耗时包含排队等待'}>
+            <p className="text-[13px] text-soft">{formatDuration(timing.total)}</p>
+          </div>
+          <span className="text-xs tabular-nums text-muted-foreground">{time(task.created)}</span>
+          <ChevronRight size={14} className="text-faint" />
+        </button>
+      </div>
     })}
   </div></div>
 }
 
-export function Tasks({ data, create, openTask }: { data: Snapshot; create: () => void; openTask: (id: string) => void }) {
+export function Tasks({ data, create, openTask, forceCancel }: { data: Snapshot; create: () => void; openTask: (id: string) => void; forceCancel: (ids: string[]) => Promise<boolean> }) {
   const [filter, setFilter] = useState<Filter>('all'), [query, setQuery] = useState('')
+  const [selected, setSelected] = useState(new Set<string>()), [confirmIds, setConfirmIds] = useState<string[]>([])
+  const tasks = [...data.tasks, ...data.olderActiveTasks]
   const q = query.trim().toLowerCase()
-  const filtered = data.tasks.filter(t => filters[filter](t) && `${t.prompt} ${t.id} ${t.model}`.toLowerCase().includes(q))
-  const count = (key: Filter) => data.tasks.filter(filters[key]).length
+  const filtered = tasks.filter(t => filters[filter](t) && `${t.prompt} ${t.id} ${t.model}`.toLowerCase().includes(q))
+  const eligible = filtered.filter(t => t.forceCancellable).map(t => t.id)
+  const selectedIds = eligible.filter(id => selected.has(id))
+  const allSelected = eligible.length > 0 && selectedIds.length === eligible.length
+  const count = (key: Filter) => tasks.filter(filters[key]).length
+  function toggle(id: string) {
+    setSelected(previous => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
   return <section className="panel overflow-hidden">
     <div className="panel-heading flex-wrap">
-      <Tabs label="按状态筛选任务" value={filter} onChange={setFilter} items={[{ key: 'all', label: '全部', count: data.tasks.length }, { key: 'active', label: '进行中', count: count('active') }, { key: 'success', label: '已完成', count: count('success') }, { key: 'failed', label: '有失败', count: count('failed'), alert: true }]} />
-      <div className="relative"><Search size={14} className="absolute left-2.5 top-2 text-faint" /><Input aria-label="搜索任务" placeholder="搜索提示词、任务 ID 或模型" className="h-8 w-64 pl-8 text-[13px]" value={query} onChange={e => setQuery(e.target.value)} /></div>
+      <Tabs label="按状态筛选任务" value={filter} onChange={value => { setFilter(value); setSelected(new Set()) }} items={[{ key: 'all', label: '全部', count: tasks.length }, { key: 'active', label: '进行中', count: count('active') }, { key: 'success', label: '已完成', count: count('success') }, { key: 'failed', label: '有失败', count: count('failed'), alert: true }]} />
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative"><Search size={14} className="absolute left-2.5 top-2 text-faint" /><Input aria-label="搜索任务" placeholder="搜索提示词、任务 ID 或模型" className="h-8 w-64 pl-8 text-[13px]" value={query} onChange={e => { setQuery(e.target.value); setSelected(new Set()) }} /></div>
+        <Button size="sm" variant="outline" disabled={!selectedIds.length} onClick={() => setConfirmIds(selectedIds)}>强制取消{selectedIds.length ? `（${selectedIds.length}）` : ''}</Button>
+      </div>
     </div>
-    {filtered.length ? <TaskTable now={data.serverTime} tasks={filtered} openTask={openTask} /> : <div className="py-16 text-center">
+    {filtered.length ? <TaskTable now={data.serverTime} tasks={filtered} openTask={openTask} selection={{ selected, toggle, allSelected, canSelect: eligible.length > 0, toggleAll: () => setSelected(new Set(allSelected ? [] : eligible)) }} /> : <div className="py-16 text-center">
       <EmptyArt />
       <h3 className="font-medium">{data.tasks.length ? '没有匹配的任务' : '第一组图片，从这里开始'}</h3>
       <p className="mt-2 text-[13px] text-muted-foreground">{data.tasks.length ? '换个关键词或状态试试。' : '支持一次生成 7 张图片，逐张查看进度与结果。'}</p>
       {data.tasks.length ? <Button className="mt-5" variant="outline" size="sm" onClick={() => { setQuery(''); setFilter('all') }}>清除筛选</Button> : <Button className="mt-5" size="sm" onClick={create}><Plus />新建任务</Button>}
     </div>}
-    {data.tasks.length >= 100 && <p className="border-t px-3.5 py-2.5 text-xs text-muted-foreground">仅显示最近 100 个任务。</p>}
+    {data.tasks.length >= 100 && <p className="border-t px-3.5 py-2.5 text-xs text-muted-foreground">显示最近 100 个任务及更早仍在队列中的任务。</p>}
+    <ForceCancelDialog count={confirmIds.length} close={() => setConfirmIds([])} onConfirm={async () => {
+      if (await forceCancel(confirmIds)) { setConfirmIds([]); setSelected(new Set()) }
+    }} />
   </section>
 }
 

@@ -73,6 +73,8 @@ Codex 请求体和响应的匿名临时文件在请求结束或进程退出时�
 
 任务列表显示总耗时（从提交到结束，包含排队）和已结束图片的平均处理耗时。详情中每张图片分别显示排队等待与本次处理耗时，处理时间包含参考图读取、生图及上传，进行中每 3 秒更新。重试重新记录本次排队和开始时间；仅重传时显示本次重传时间，任务总耗时仍保留完整的提交至结束时长。旧记录没有时间信息时显示「—」。
 
+队列积压时，管理员可在「任务队列」中勾选需要丢弃的旧任务，再选择「强制取消」。进行中的筛选也会显示超过最近 100 条记录、仍占用队列或账号名额的任务。强制取消会立即释放所选任务的待处理图片名额，保留已交付的结果。OpenAI 本地请求会中止，网页和 Codex 流程会丢弃旧结果并回收空闲的适配器进程。上游已接收的请求仍可能完成或计费。
+
 账号巡检遇到 TLS、连接超时等临时网络故障，会最多尝试 3 次；仍失败则显示网络错误，并约 30～45 秒后自动重新验证。失效凭证不走这条快速重试流程，图片生成也不会自动重发。验证前若刷新了 Token，后续网络故障不会丢失已轮换的凭证。此机制改善临时故障恢复，不代表解决服务器出站网络本身的问题。
 
 账号凭证临近到期时，同一账号的并发请求共用一次续期，先保存轮换后的凭证，再开始生图；旧请求迟到的结果不能覆盖新凭证。账号验证遇到 `token invalidated`（上游 HTTP 401）且保存了 `refresh_token` 时，会尝试续期一次并重新验证，即使 Token 标记的到期时间还没到。该恢复只重试账号验证，不自动重发图片生成。缺少或已失效的 `refresh_token` 仍需重新授权，或重新导入完整凭证；同一账号身份会更新原记录，无需先删除账号。
@@ -93,7 +95,7 @@ curl https://your-service.example/v1/image-tasks \
   -d '{"model":"gpt-image-2","prompt":"极简护肤品广告摄影","n":7}'
 ```
 
-返回 HTTP 202 和任务对象。轮询 `GET /v1/image-tasks/{id}`；每张图片有独立的 `queued/generating/uploading/success/error` 状态和结果 `url`。
+返回 HTTP 202 和任务对象。轮询 `GET /v1/image-tasks/{id}`，获取每张图片的 `queued/generating/uploading/success/error/cancelled` 状态和结果 `url`。
 
 - `POST /v1/images/generations`：同步返回，默认 `response_format: "url"`，也支持 `b64_json`。
 - `POST /v1/images/edits`：接受 `multipart/form-data` 的 `image` 单文件或 `image[]` 多文件，以及 JSON 图片地址。默认返回 `data[].b64_json`，可显式设置 `response_format: "url"` 返回存储地址。
@@ -102,6 +104,7 @@ curl https://your-service.example/v1/image-tasks \
 - 同步等待最多 180 秒。超时返回 HTTP 504 和 `task_id`；后台任务继续执行，应查询已有任务，勿直接重新提交。
 - `POST /v1/image-tasks/{id}/retry`：重试失败图片；已有暂存结果仅重传。已取消任务不可重试。
 - `POST /v1/image-tasks/{id}/cancel`：取消尚未开始的图片；正在生成的图片仍完成并保存。
+- `POST /api/tasks/force-cancel` 仅供管理员使用。请求体传入 `task_ids` 字符串数组，响应按 `cancelled` 和 `skipped` 返回任务 ID。已结束或不存在的任务会跳过，重复发送同一批 ID 不会重复释放名额。
 - `GET /v1/models`：默认返回 `gpt-image-2`（网页来源）、`codex-gpt-image-2`（Codex 来源，使用上游 `gpt-image-2`）、`gpt-image-2.5-sunburst`、`gpt-image-2.6-sunburst` 和 `gpt-image-2.6-flare`（后三者为 Codex 来源，原样传递模型名）。每个条目包含 `source`、`sizes`、`qualities`。管理员添加的 OpenAI API 映射使用自定义模型 ID 和 `source: "openai"`。`available` 仅表示账号池中有可用的对应来源账号或 API Key，不代表已逐一验证模型权限；网页来源的可用性把 Codex 授权账号也计入。
 
 ### 配置生图模型
@@ -141,6 +144,8 @@ Codex 请求复用适配器已有的 curl_cffi 客户端，以使用一致的 TL
 使用 API 4K 时，先在模型配置的「支持的尺寸」中加入 `3840x2160`（横图）和/或 `2160x3840`（竖图），客户端 size 填写对应像素尺寸。未配置的尺寸会自动匹配到列表中的接近项，例如配置包含 3840x2160 时，4096x2304 会匹配到它；相同比例的 1K、2K、4K 候选也会比较分辨率，不再总是选择第一项。JSON 生成和 multipart 编辑使用相同规则，不会将未配置的请求尺寸原样发送上游。OpenAI API 的配置尺寸仍须满足宽高为 16 的倍数、每边最多 3840、比例介于 1:3～3:1、总像素为 655360～8294400 的约束。quality 只控制质量档位；已有任务保留提交时确定的尺寸，需要应用新匹配规则时请新建任务。
 
 无参考图使用官方 [Images Generations 接口](https://developers.openai.com/api/reference/resources/images/methods/generate)，有参考图使用 [Images Edits 接口](https://developers.openai.com/api/reference/resources/images/methods/edit)，保留图片顺序、尺寸和质量参数。每张图请求一次，结果保存为 PNG，并继续使用现有本地存储或 OSS、异步队列、URL / Base64 交付流程。上游错误、连接异常或超时不自动重发，避免重复生成；实际可用模型与额度由 API Key 权限决定。
+
+OpenAI API 来源的图片从取得 Key 并发名额起最多等待 4 分钟，包括处理参考图和读取上游结果。若后台设置的单图超时更短，则采用该设置。超时会取消本地请求，将图片标为失败，并立即释放名额给队列中的下一张图。上游可能已处理该请求，请确认后再手动重试。
 
 编辑请求先将 multipart 请求体按块写入私有临时文件，再以确定的长度上传，避免当前 Bun 与 HTTPS 代理组合下直接发送流式请求体时出现连接意外关闭。该方式不会把多张参考图合并成一个内存缓冲区；请求结束后清理临时文件，异常退出的残留由常规磁盘清理回收。连接中断时会提示上游结果未知，需要确认后手动重试。
 

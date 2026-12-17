@@ -54,3 +54,7 @@ export function ConfirmDialog({ open, onOpenChange, title, description, confirm,
     </DialogContent>
   </Dialog>
 }
+
+export function ForceCancelDialog({ count, close, onConfirm }: { count: number; close: () => void; onConfirm: () => Promise<unknown> }) {
+  return <ConfirmDialog open={count > 0} onOpenChange={open => { if (!open) close() }} title={`强制取消 ${count} 个任务？`} description="未完成的图片将被取消并释放队列名额，已交付的图片会保留。上游已收到请求时，仍可能完成并计费。" confirm="强制取消" onConfirm={onConfirm} />
+}

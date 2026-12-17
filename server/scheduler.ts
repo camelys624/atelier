@@ -8,13 +8,13 @@ import { persistImage, cleanupUploadedFile } from './storage'
 import { accountSource, isUploadedReference, uploadedReferenceFile } from './image-input'
 import { CODEX_IMAGE_PLANS, needsAccountRefresh } from './account-policy'
 import { modelConfiguration } from './image-models'
-import { generateOpenAIImage, OpenAIRequestError } from './openai'
+import { generateOpenAIImage, OpenAIImageTimeoutError, OpenAIRequestError, withOpenAIImageTimeout } from './openai'
 
 mkdirSync(resolve(dataDir, 'spool'), { recursive: true, mode: 0o700 })
-const running = new Set<string>()
+const running = new Map<string, AbortController>()
 const refreshing = new Set<string>()
 // Images whose timed-out attempt may still be running upstream; they cannot be retried until it ends.
-const settling = new Set<string>()
+const settling = new Map<string, { taskId: string; accountId: string; cooldownUntil: number }>()
 let timer: ReturnType<typeof setInterval> | undefined
 let stopped = false
 export const baseUrl = () => (process.env.BASE_URL || `http://127.0.0.1:${process.env.PORT || 3080}`).replace(/\/$/, '')
@@ -85,49 +85,76 @@ async function demoImage(imageId: string, index: number) {
   await Bun.write(path, svg)
   return { path, mime: 'image/svg+xml', bytes: Buffer.byteLength(svg) }
 }
-async function upload(imageId: string) {
+async function upload(imageId: string, signal: AbortSignal) {
   const image = db.query<ImageRow, [string]>('SELECT * FROM images WHERE id=?').get(imageId)!
   // Demo previews stay local and never pretend to test OSS credentials.
   const task = getTask(image.task_id)!
-  const result = task.demo ? { url: `${baseUrl()}/media/${imageId}`, key: '' } : await persistImage(image, baseUrl())
-  db.run("UPDATE images SET status='success',url=?,object_key=?,finished=?,error=NULL WHERE id=?", [result.url, result.key || null, Date.now(), image.id])
-  if (!task.demo) await cleanupUploadedFile(image)
+  try {
+    const result = task.demo ? { url: `${baseUrl()}/media/${imageId}`, key: '', discard: undefined } : await persistImage(image, baseUrl(), signal)
+    const { changes } = db.run("UPDATE images SET status='success',url=?,object_key=?,finished=?,error=NULL WHERE id=? AND status='uploading'", [result.url, result.key || null, Date.now(), image.id])
+    if (!changes) await result.discard?.().catch(error => console.warn('清理已取消的图片上传失败', image.id, safeError(error)))
+    else if (!task.demo) await cleanupUploadedFile(image)
+  } finally {
+    if (signal.aborted && image.local_path) await unlink(image.local_path).catch(() => {})
+  }
 }
-async function execute(job: NonNullable<ReturnType<typeof claimImage>>) {
+async function generate(job: NonNullable<ReturnType<typeof claimImage>>, signal: AbortSignal) {
   const { image, account, task } = job
-  let slotReleased = false, attemptEnded: Promise<unknown> = Promise.resolve()
+  if (task.demo) return demoImage(image.id, image.position)
+  let attemptEnded = Promise.resolve()
   // Reference images go to the adapter as file paths; URL references are downloaded to the spool for this attempt.
   const refs: string[] = [], downloaded: string[] = []
   try {
-    if (!task.demo) for (const [index, reference] of (JSON.parse(task.refs) as string[]).entries()) {
+    for (const [index, reference] of (JSON.parse(task.refs) as string[]).entries()) {
+      signal.throwIfAborted()
       if (isUploadedReference(reference)) { refs.push(await uploadedReferenceFile(reference)); continue }
       const path = resolve(dataDir, 'spool', `${image.id}.${image.attempts}.ref${index}`)
       downloaded.push(path)
-      await fetchReference(reference, path)
+      await fetchReference(reference, path, signal)
       refs.push(path)
     }
     const request = { prompt: task.prompt, model: task.upstream_model || task.model, size: task.size, quality: task.quality, images: refs, imageId: image.id, attempt: image.attempts, source: task.source }
-    const result = task.demo ? await demoImage(image.id, image.position) : task.source === 'openai' ? await generateOpenAIImage(account!, { ...request, owner: task.owner }) : await generateImage(account!, request)
+    signal.throwIfAborted()
+    if (task.source === 'openai') return await generateOpenAIImage(account!, { ...request, owner: task.owner }, signal)
+    return await generateImage(account!, request, signal)
+  } catch (error) {
+    if (error instanceof AdapterTimeoutError) attemptEnded = error.settled
+    throw error
+  } finally {
+    void attemptEnded.then(() => Promise.all(downloaded.map(path => unlink(path).catch(() => {}))))
+  }
+}
+async function execute(job: NonNullable<ReturnType<typeof claimImage>>, signal: AbortSignal) {
+  const { image, account, task } = job
+  let slotReleased = false
+  try {
+    const result = !task.demo && task.source === 'openai' ? await withOpenAIImageTimeout(deadline => generate(job, deadline), signal) : await generate(job, signal)
+    if (signal.aborted) { await unlink(result.path).catch(() => {}); return }
     db.transaction(() => {
       db.run("UPDATE images SET status='uploading',local_path=?,mime=?,bytes=? WHERE id=?", [result.path, result.mime, result.bytes, image.id])
       if (account) db.run("UPDATE accounts SET inflight=MAX(0,inflight-1),success=success+1,quota=CASE WHEN quota IS NULL THEN NULL ELSE MAX(0,quota-1) END,status=CASE WHEN status='disabled' THEN 'disabled' WHEN quota=1 THEN 'limited' ELSE status END WHERE id=?", [account.id])
     }).immediate()
     slotReleased = true
-    await upload(image.id)
+    await upload(image.id, signal)
   } catch (error) {
+    if (signal.aborted) return
     const message = safeError(error)
     db.run("UPDATE images SET status='error',error=?,finished=? WHERE id=?", [message, Date.now(), image.id])
-    const timedOut = error instanceof AdapterTimeoutError
+    const adapterTimedOut = error instanceof AdapterTimeoutError
+    const openAITimedOut = error instanceof OpenAIImageTimeoutError
     const invalidKey = account?.source === 'openai' && error instanceof OpenAIRequestError && error.status === 401
-    if (account && !slotReleased) db.run(`UPDATE accounts SET fail=fail+1,cooldown_until=?,last_error=?,status=CASE WHEN status='disabled' THEN 'disabled' WHEN ? THEN 'error' ELSE status END${timedOut ? '' : ',inflight=MAX(0,inflight-1)'} WHERE id=?`, [Date.now() + 60_000, message, invalidKey ? 1 : 0, account.id])
-    if (timedOut) {
+    const cooldownUntil = Date.now() + 60_000
+    if (account && !slotReleased) db.run(`UPDATE accounts SET fail=fail+1,cooldown_until=COALESCE(?,cooldown_until),last_error=?,status=CASE WHEN status='disabled' THEN 'disabled' WHEN ? THEN 'error' ELSE status END${adapterTimedOut ? '' : ',inflight=MAX(0,inflight-1)'} WHERE id=?`, [openAITimedOut ? null : cooldownUntil, message, invalidKey ? 1 : 0, account.id])
+    if (adapterTimedOut && account) {
       // The attempt may still be generating upstream: keep its account slot and block retries until the adapter lets it go.
-      attemptEnded = error.settled
-      settling.add(image.id)
-      void error.settled.then(() => { settling.delete(image.id); if (account) db.run('UPDATE accounts SET inflight=MAX(0,inflight-1) WHERE id=?', [account.id]); void pump() })
+      settling.set(image.id, { taskId: task.id, accountId: account.id, cooldownUntil })
+      void error.settled.then(() => {
+        if (!settling.delete(image.id)) return // Force cancellation already released this slot.
+        db.run('UPDATE accounts SET inflight=MAX(0,inflight-1) WHERE id=?', [account.id])
+        void pump()
+      })
     }
   } finally {
-    void attemptEnded.then(() => Promise.all(downloaded.map(path => unlink(path).catch(() => {}))))
     running.delete(image.id)
     updateTaskStatus(task.id)
     void pump()
@@ -141,16 +168,55 @@ export async function pump() {
     // Recover uploads separately: a persisted result must never be regenerated.
     for (const image of db.query<ImageRow, []>("SELECT * FROM images WHERE status='uploading'").all()) {
       if (running.has(image.id)) continue
-      running.add(image.id)
-      void upload(image.id).catch(error => db.run("UPDATE images SET status='error',error=?,finished=? WHERE id=?", [safeError(error), Date.now(), image.id])).finally(() => { running.delete(image.id); updateTaskStatus(image.task_id) })
+      const controller = new AbortController()
+      running.set(image.id, controller)
+      void upload(image.id, controller.signal).catch(error => db.run("UPDATE images SET status='error',error=?,finished=? WHERE id=? AND status='uploading'", [safeError(error), Date.now(), image.id])).finally(() => { running.delete(image.id); updateTaskStatus(image.task_id) })
     }
     // Account slots are the only concurrency limit; claim until no queued image has a free account.
     for (let job = claimImage(); job; job = claimImage()) {
-      running.add(job.image.id)
-      void execute(job)
+      const controller = new AbortController()
+      running.set(job.image.id, controller)
+      void execute(job, controller.signal)
     }
     for (const task of db.query<Task, []>("SELECT * FROM tasks WHERE status IN ('queued','running')").all()) updateTaskStatus(task.id)
   } finally { pumping = false }
+}
+export function isForceCancellable(image: Pick<ImageRow, 'id' | 'status'>) {
+  return ['queued', 'generating', 'uploading'].includes(image.status) || settling.has(image.id)
+}
+export function forceCancellableTaskIds() {
+  const pending = db.query<{ task_id: string }, []>("SELECT DISTINCT task_id FROM images WHERE status IN ('queued','generating','uploading')").all()
+  return new Set([...pending.map(image => image.task_id), ...Array.from(settling.values(), attempt => attempt.taskId)])
+}
+export function forceCancelTasks(taskIds: string[]) {
+  const cancelled: string[] = [], skipped: string[] = [], cancelledImages: ImageRow[] = []
+  db.transaction(() => {
+    const now = Date.now()
+    for (const taskId of new Set(taskIds)) {
+      const images = taskImages(taskId).filter(isForceCancellable)
+      if (!images.length) { skipped.push(taskId); continue }
+      for (const image of images) {
+        db.run("UPDATE images SET status='cancelled',finished=?,local_path=NULL,url=NULL,object_key=NULL,error=NULL WHERE id=?", [now, image.id])
+        const timedOut = settling.get(image.id)
+        if (timedOut) {
+          db.run('UPDATE accounts SET inflight=MAX(0,inflight-1),cooldown_until=CASE WHEN cooldown_until=? THEN 0 ELSE cooldown_until END WHERE id=?', [timedOut.cooldownUntil, timedOut.accountId])
+        } else if (image.status === 'generating' && image.account_id) {
+          db.run('UPDATE accounts SET inflight=MAX(0,inflight-1) WHERE id=?', [image.account_id])
+        }
+      }
+      db.run("UPDATE tasks SET status='cancelled',updated=? WHERE id=?", [now, taskId])
+      cancelled.push(taskId)
+      cancelledImages.push(...images)
+    }
+  }).immediate()
+  for (const image of cancelledImages) {
+    settling.delete(image.id)
+    const controller = running.get(image.id)
+    if (controller) controller.abort()
+    else if (image.local_path) void unlink(image.local_path).catch(() => {})
+  }
+  if (cancelled.length) void pump()
+  return { cancelled, skipped }
 }
 export function retryTask(taskId: string) {
   if (getTask(taskId)?.status === 'cancelled') throw new Error('已取消的任务无法重试，请新建任务')
