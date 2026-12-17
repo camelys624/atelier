@@ -142,6 +142,8 @@ Codex 请求复用适配器已有的 curl_cffi 客户端，以使用一致的 TL
 
 无参考图使用官方 [Images Generations 接口](https://developers.openai.com/api/reference/resources/images/methods/generate)，有参考图使用 [Images Edits 接口](https://developers.openai.com/api/reference/resources/images/methods/edit)，保留图片顺序、尺寸和质量参数。每张图请求一次，结果保存为 PNG，并继续使用现有本地存储或 OSS、异步队列、URL / Base64 交付流程。上游错误、连接异常或超时不自动重发，避免重复生成；实际可用模型与额度由 API Key 权限决定。
 
+OpenAI API 来源的图片从取得 Key 并发名额起最多等待 4 分钟，包括处理参考图和读取上游结果。若后台设置的单图超时更短，则采用该设置。超时会取消本地请求，将图片标为失败，并立即释放名额给队列中的下一张图。上游可能已处理该请求，请确认后再手动重试。
+
 编辑请求先将 multipart 请求体按块写入私有临时文件，再以确定的长度上传，避免当前 Bun 与 HTTPS 代理组合下直接发送流式请求体时出现连接意外关闭。该方式不会把多张参考图合并成一个内存缓冲区；请求结束后清理临时文件，异常退出的残留由常规磁盘清理回收。连接中断时会提示上游结果未知，需要确认后手动重试。
 
 401 认证失败会将对应 Key 标为异常，其余 Key 继续处理排队任务。其他失败会让对应 Key 冷却约一分钟。失败图片不自动换 Key 重发，需要管理员确认后手动重试。停用全部 Key 后，已有排队任务等待重新启用 Key，新的任务会提示无可用 Key。

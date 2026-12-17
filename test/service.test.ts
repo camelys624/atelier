@@ -444,6 +444,58 @@ describe('OpenAI API keys and model mappings', () => {
       expect(store.accounts()[0]).toMatchObject({ inflight: 0, status: 'error', fail: 1 })
     } finally { fetch.mockRestore() }
   })
+  test.each([
+    { mode: 'generation', configured: 600, limit: 240 },
+    { mode: 'edit', configured: 90, limit: 90 },
+  ])('cancels a stalled OpenAI $mode and immediately starts the next job on the same key', async ({ mode, configured, limit }) => {
+    await setup(1)
+    saveSettings({ ...defaults, jobTimeoutSeconds: configured })
+    const controller = new AbortController()
+    const timeout = spyOn(AbortSignal, 'timeout').mockReturnValueOnce(controller.signal)
+    let finishBody!: () => void
+    const stalled = new Promise<void>(resolve => { finishBody = resolve })
+    const payload = { data: [{ b64_json: png.toString('base64') }] }
+    const delayedResponse = Response.json(payload)
+    const readBody = spyOn(delayedResponse, 'json').mockImplementation(async () => { await stalled; return payload })
+    const fetch = mockFetch(async () => Response.json(payload)).mockResolvedValueOnce(delayedResponse)
+    try {
+      let first: { id: string }
+      if (mode === 'edit') {
+        const form = new FormData()
+        form.set('model', alias); form.set('prompt', 'stalled edit'); form.set('async', 'true')
+        form.append('image[]', new File([png], 'reference.png', { type: 'image/png' }))
+        const response = await handleApi(new Request('http://127.0.0.1:3080/v1/images/edits', { method: 'POST', headers: admin, body: form }))
+        expect(response.status).toBe(202)
+        first = await response.json()
+      } else first = await (await request('/v1/image-tasks', { model: alias, prompt: 'stalled generation' })).json()
+      await waitFor(() => readBody.mock.calls.length === 1)
+      const second = await (await request('/v1/image-tasks', { model: alias, prompt: 'next in queue' })).json()
+      expect(timeout.mock.calls[0]).toEqual([limit * 1000])
+      expect(fetch.mock.calls[0][1]?.signal).toBe(controller.signal)
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(getTask(second.id)?.status).toBe('queued')
+
+      controller.abort()
+      await done(second.id)
+      expect(getTask(second.id)?.status).toBe('success')
+      expect(getTask(first.id)?.status).toBe('error')
+      const image = taskImages(first.id)[0]
+      expect(image).toMatchObject({ status: 'error', attempts: 1, local_path: null })
+      expect(image.error).toContain(`超过 ${limit} 秒，已取消本次请求`)
+      expect(store.accounts()[0]).toMatchObject({ inflight: 0, cooldown_until: 0, success: 1, fail: 1 })
+      expect(fetch).toHaveBeenCalledTimes(2)
+
+      finishBody()
+      await waitFor(() => readdirSync(join(temporary, 'spool')).every(file => !file.startsWith(image.id)))
+      expect(taskImages(first.id)[0]).toEqual(image)
+    } finally {
+      controller.abort()
+      finishBody()
+      fetch.mockRestore()
+      readBody.mockRestore()
+      timeout.mockRestore()
+    }
+  })
   test('a disconnected edit reports an uncertain result, removes upload artifacts and never replays the request', async () => {
     await setup(1)
     const reference = Buffer.concat([png, Buffer.alloc(1024 * 1024, 42)])
