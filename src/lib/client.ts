@@ -14,5 +14,10 @@ export type Settings = { queueLimit: number; jobTimeoutSeconds: number; refreshM
 export type Model = { id: string; name: string; source: 'web' | 'codex' | 'openai'; upstreamModel?: string; description: string; accounts: number; sizes: string[]; qualities: string[]; enabled: boolean; isDefault: boolean }
 export const modelSourceLabel = (source: Model['source']) => ({ web: 'ChatGPT 网页', codex: 'Codex', openai: 'OpenAI API' })[source]
 export const preferredModel = (models: Model[]) => (models.find(m => m.isDefault && m.accounts > 0) || models.find(m => m.accounts > 0) || models.find(m => m.isDefault) || models[0])?.id || 'gpt-image-2'
-export type Snapshot = { accounts: Account[]; tasks: Task[]; olderActiveTasks: Task[]; keys: ApiKey[]; settings: Settings; counts: Record<string, number>; delivered: Record<string, number>; models: Model[]; configuredModels: Model[]; responsesModel: string; hourly: { hour: number; count: number }[]; serverTime: number; baseUrl: string }
+export type ImageFailure = {
+  id: number; failed_at: number; task_id: string; image_id: string; position: number; attempts: number
+  source: Model['source']; model: string; stage: 'generation' | 'upload' | 'reupload' | 'restart'; reason: string
+  waiting_ms: number | null; generation_ms: number | null; upload_ms: number | null
+}
+export type Snapshot = { accounts: Account[]; tasks: Task[]; olderActiveTasks: Task[]; recentFailures: ImageFailure[]; keys: ApiKey[]; settings: Settings; counts: Record<string, number>; delivered: Record<string, number>; models: Model[]; configuredModels: Model[]; responsesModel: string; hourly: { hour: number; count: number }[]; serverTime: number; baseUrl: string }
 export type DeviceAuthorization = { id: string; status: 'pending' | 'exchanging' | 'success' | 'failed' | 'expired' | 'cancelled'; verificationUrl: string; userCode: string; expires: number; pollInterval: number; error: string | null; accountId: string | null; accountStatus: string | null; accountName: string | null; targetAccountId: string | null }

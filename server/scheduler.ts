@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { db, dataDir, settings, accounts, getAccount, getTask, taskImages, id, hash, type Account, type ImageRow, type Task } from './store'
+import { db, dataDir, settings, accounts, getAccount, getTask, taskImages, failImage, id, hash, type Account, type ImageRow, type Task } from './store'
 import { AdapterTimeoutError, generateImage, refreshAccount, safeError } from './adapter'
 import { fetchReference } from './network'
 import { persistImage, cleanupUploadedFile } from './storage'
@@ -126,7 +126,7 @@ async function generate(job: NonNullable<ReturnType<typeof claimImage>>, signal:
 }
 async function execute(job: NonNullable<ReturnType<typeof claimImage>>, signal: AbortSignal) {
   const { image, account, task } = job
-  let slotReleased = false
+  let uploadStarted: number | undefined
   try {
     const result = !task.demo && task.source === 'openai' ? await withOpenAIImageTimeout(deadline => generate(job, deadline), signal) : await generate(job, signal)
     if (signal.aborted) { await unlink(result.path).catch(() => {}); return }
@@ -134,17 +134,18 @@ async function execute(job: NonNullable<ReturnType<typeof claimImage>>, signal: 
       db.run("UPDATE images SET status='uploading',local_path=?,mime=?,bytes=? WHERE id=?", [result.path, result.mime, result.bytes, image.id])
       if (account) db.run("UPDATE accounts SET inflight=MAX(0,inflight-1),success=success+1,quota=CASE WHEN quota IS NULL THEN NULL ELSE MAX(0,quota-1) END,status=CASE WHEN status='disabled' THEN 'disabled' WHEN quota=1 THEN 'limited' ELSE status END WHERE id=?", [account.id])
     }).immediate()
-    slotReleased = true
+    uploadStarted = Date.now()
     await upload(image.id, signal)
   } catch (error) {
     if (signal.aborted) return
     const message = safeError(error)
-    db.run("UPDATE images SET status='error',error=?,finished=? WHERE id=?", [message, Date.now(), image.id])
+    failImage(image.id, message, uploadStarted == null ? 'generation' : 'upload', uploadStarted)
+    if (uploadStarted != null) return // Generation already released the account slot.
     const adapterTimedOut = error instanceof AdapterTimeoutError
     const openAITimedOut = error instanceof OpenAIImageTimeoutError
     const invalidKey = account?.source === 'openai' && error instanceof OpenAIRequestError && error.status === 401
     const cooldownUntil = Date.now() + 60_000
-    if (account && !slotReleased) db.run(`UPDATE accounts SET fail=fail+1,cooldown_until=COALESCE(?,cooldown_until),last_error=?,status=CASE WHEN status='disabled' THEN 'disabled' WHEN ? THEN 'error' ELSE status END${adapterTimedOut ? '' : ',inflight=MAX(0,inflight-1)'} WHERE id=?`, [openAITimedOut ? null : cooldownUntil, message, invalidKey ? 1 : 0, account.id])
+    if (account) db.run(`UPDATE accounts SET fail=fail+1,cooldown_until=COALESCE(?,cooldown_until),last_error=?,status=CASE WHEN status='disabled' THEN 'disabled' WHEN ? THEN 'error' ELSE status END${adapterTimedOut ? '' : ',inflight=MAX(0,inflight-1)'} WHERE id=?`, [openAITimedOut ? null : cooldownUntil, message, invalidKey ? 1 : 0, account.id])
     if (adapterTimedOut && account) {
       // The attempt may still be generating upstream: keep its account slot and block retries until the adapter lets it go.
       settling.set(image.id, { taskId: task.id, accountId: account.id, cooldownUntil })
@@ -170,7 +171,10 @@ export async function pump() {
       if (running.has(image.id)) continue
       const controller = new AbortController()
       running.set(image.id, controller)
-      void upload(image.id, controller.signal).catch(error => db.run("UPDATE images SET status='error',error=?,finished=? WHERE id=? AND status='uploading'", [safeError(error), Date.now(), image.id])).finally(() => { running.delete(image.id); updateTaskStatus(image.task_id) })
+      const uploadStarted = Date.now()
+      void upload(image.id, controller.signal)
+        .catch(error => failImage(image.id, safeError(error), 'reupload', uploadStarted))
+        .finally(() => { running.delete(image.id); updateTaskStatus(image.task_id) })
     }
     // Account slots are the only concurrency limit; claim until no queued image has a free account.
     for (let job = claimImage(); job; job = claimImage()) {

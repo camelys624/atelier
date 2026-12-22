@@ -46,7 +46,7 @@ if (process.argv.includes('--worker')) {
   chmodSync(path, 0o700); stopAdapters()
 }
 async function waitFor(check: () => boolean, timeout = 10_000) { const deadline = Date.now() + timeout; while (!check()) { if (Date.now() > deadline) throw new Error('Timed out'); await Bun.sleep(25) } }
-beforeEach(() => { db.exec('DELETE FROM images; DELETE FROM tasks; DELETE FROM accounts; DELETE FROM api_keys; DELETE FROM sessions; DELETE FROM settings; DELETE FROM device_authorizations; DELETE FROM image_model_config; DELETE FROM openai_api_config;'); saveSettings(structuredClone(defaults)) })
+beforeEach(() => { db.exec('DELETE FROM image_failures; DELETE FROM images; DELETE FROM tasks; DELETE FROM accounts; DELETE FROM api_keys; DELETE FROM sessions; DELETE FROM settings; DELETE FROM device_authorizations; DELETE FROM image_model_config; DELETE FROM openai_api_config;'); saveSettings(structuredClone(defaults)) })
 afterAll(() => { db.close(); rmSync(temporary, { recursive: true, force: true }) })
 
 describe('web model management', () => {
@@ -430,6 +430,23 @@ describe('OpenAI API keys and model mappings', () => {
       expect(fetch).toHaveBeenCalledTimes(5)
     } finally { release(); if (first?.id) await done(first.id); if (second?.id) await done(second.id); fetch.mockRestore() }
   })
+  test('logs an OSS rejection separately from a successful generation without penalizing the key', async () => {
+    await setup(1)
+    saveSettings({ ...defaults, storage: 'oss', oss: { ...defaults.oss, region: 'oss-cn-hangzhou', bucket: 'test-bucket', accessKeyId: 'test-only', accessKeySecret: 'test-only' } })
+    const fetch = mockFetch(async () => Response.json({ data: [{ b64_json: png.toString('base64') }] }))
+    const put = spyOn(OSS.prototype, 'put').mockRejectedValue(new Error('AccessDenied HTTP 403: private response'))
+    try {
+      const task = await (await request('/v1/image-tasks', { model: alias, prompt: 'upload' })).json()
+      await done(task.id)
+      const [image] = taskImages(task.id)
+      expect(image.status).toBe('error')
+      expect(store.recentFailures()).toEqual([expect.objectContaining({
+        image_id: image.id, stage: 'upload', reason: 'AccessDenied（HTTP 403）',
+        generation_ms: expect.any(Number), upload_ms: expect.any(Number),
+      })])
+      expect(store.accounts()[0]).toMatchObject({ inflight: 0, success: 1, fail: 0 })
+    } finally { put.mockRestore(); fetch.mockRestore() }
+  })
   test('redacts provider errors, never retries failed paid generations and releases capacity', async () => {
     await setup(1)
     const fetch = mockFetch(async () => Response.json({ error: { message: `Invalid API key: ${apiKey}` } }, { status: 401 }))
@@ -439,6 +456,9 @@ describe('OpenAI API keys and model mappings', () => {
       expect(getTask(task.id)!.status).toBe('error')
       expect(taskImages(task.id)[0].error).toContain('HTTP 401')
       expect(taskImages(task.id)[0].error).not.toContain(apiKey)
+      const { recentFailures } = await (await request('/api/bootstrap')).json()
+      expect(recentFailures).toEqual([expect.objectContaining({ task_id: task.id, stage: 'generation', source: 'openai', model: alias, reason: '请求失败（HTTP 401）' })])
+      expect(JSON.stringify(recentFailures)).not.toContain(apiKey)
       expect(taskImages(task.id)[0].attempts).toBe(1)
       expect(fetch).toHaveBeenCalledTimes(1)
       expect(store.accounts()[0]).toMatchObject({ inflight: 0, status: 'error', fail: 1 })
@@ -484,6 +504,10 @@ describe('OpenAI API keys and model mappings', () => {
       const image = taskImages(first.id)[0]
       expect(image).toMatchObject({ status: 'error', attempts: 1, local_path: null })
       expect(image.error).toContain(`超过 ${limit} 秒，已取消本次请求`)
+      expect(store.recentFailures()).toEqual([expect.objectContaining({
+        image_id: image.id, reason: `生成超过 ${limit} 秒`, attempts: 1, stage: 'generation',
+        waiting_ms: image.started! - image.queued_at!, generation_ms: image.finished! - image.started!, upload_ms: null,
+      })])
       expect(store.accounts()[0]).toMatchObject({ inflight: 0, cooldown_until: 0, success: 1, fail: 1 })
       expect(fetch).toHaveBeenCalledTimes(2)
 
@@ -1172,6 +1196,46 @@ describe('durable queue and resource reservations', () => {
     expect(() => task()).toThrow('队列已满')
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM tasks').get()!.n).toBe(1)
   })
+  test('retains exactly ten failures in insertion order at identical timestamps, visible only to admins', async () => {
+    const submitted = [task('admin', 6), task('admin', 6)]
+    const images = submitted.flatMap(t => taskImages(t.id))
+    const now = Date.now()
+    const clock = spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      for (const image of images) {
+        db.run("UPDATE images SET status='generating',started=?,attempts=1 WHERE id=?", [now, image.id])
+        store.failImage(image.id, 'private provider response https://example.com/?signature=private', 'generation')
+      }
+    } finally { clock.mockRestore() }
+    expect(db.query('SELECT COUNT(*) AS n FROM image_failures').get()).toEqual({ n: 10 })
+    const { recentFailures } = await (await request('/api/bootstrap')).json()
+    expect(recentFailures.map((entry: { image_id: string }) => entry.image_id)).toEqual(images.slice(-10).reverse().map(i => i.id))
+    expect(JSON.stringify(recentFailures)).not.toMatch(/private|example.com|test prompt/)
+    const { key } = await (await request('/api/keys', { name: 'business' })).json()
+    expect((await request('/api/bootstrap', undefined, { Authorization: `Bearer ${key}` })).status).toBe(403)
+    expect(await (await request(`/v1/image-tasks/${submitted[0].id}`)).json()).not.toHaveProperty('recentFailures')
+  })
+  test('keeps failed uploads and failed reuploads after a successful retry', async () => {
+    const submitted = task('admin', 1), [image] = taskImages(submitted.id)
+    const path = join(temporary, 'retry-log.png'), now = Date.now()
+    writeFileSync(path, 'generated')
+    db.run("UPDATE images SET status='uploading',queued_at=?,started=?,local_path=?,attempts=1 WHERE id=?", [now - 390000, now - 240000, path, image.id])
+    store.failImage(image.id, 'AccessDenied: private response', 'upload', now - 1000)
+    saveSettings({ ...defaults, storage: 'oss', oss: { ...defaults.oss, region: 'oss-cn-hangzhou', bucket: 'test-bucket', accessKeyId: 'test-only', accessKeySecret: 'test-only' } })
+    const put = spyOn(OSS.prototype, 'put').mockRejectedValue(new Error('ETIMEDOUT'))
+    try {
+      scheduler.retryTask(submitted.id)
+      await waitFor(() => taskImages(submitted.id)[0].status === 'error')
+      saveSettings(structuredClone(defaults))
+      scheduler.retryTask(submitted.id)
+      await waitFor(() => getTask(submitted.id)!.status === 'success')
+      expect(put).toHaveBeenCalledTimes(1)
+      expect(store.recentFailures()).toEqual([
+        expect.objectContaining({ image_id: image.id, stage: 'reupload', attempts: 1, reason: 'ETIMEDOUT', waiting_ms: null, generation_ms: null, upload_ms: expect.any(Number) }),
+        expect.objectContaining({ image_id: image.id, stage: 'upload', reason: 'AccessDenied', waiting_ms: 150000, generation_ms: 239000, upload_ms: expect.any(Number) }),
+      ])
+    } finally { put.mockRestore() }
+  })
   test('does not blindly regenerate images interrupted by a restart', () => {
     account('a'); const submitted = task('admin', 2)
     scheduler.claimImage()
@@ -1179,6 +1243,8 @@ describe('durable queue and resource reservations', () => {
     const images = taskImages(submitted.id)
     expect(images[0].status).toBe('error')
     expect(images[0].error).toContain('避免重复生成')
+    store.recoverInterruptedTasks()
+    expect(store.recentFailures()).toEqual([expect.objectContaining({ image_id: images[0].id, stage: 'restart', generation_ms: null })])
     expect(images[1].status).toBe('queued')
     expect(store.getAccount('a')!.inflight).toBe(0)
   })
@@ -1213,6 +1279,8 @@ describe('durable queue and resource reservations', () => {
       expect(discard).toHaveBeenCalledWith(put.mock.calls[0][0])
       expect(getTask(submitted.id)?.status).toBe('cancelled')
       expect(taskImages(submitted.id)[0].status).toBe('cancelled')
+      store.failImage(image.id, 'late rejection', 'reupload', Date.now())
+      expect(store.recentFailures()).toEqual([])
     } finally { completeUpload(); put.mockRestore(); discard.mockRestore() }
   })
   test('includes work older than the recent task list so it can be selected for cancellation', async () => {

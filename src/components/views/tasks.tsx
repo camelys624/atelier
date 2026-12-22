@@ -3,8 +3,8 @@ import { ChevronRight, Image as ImageIcon, Loader2, Plus, Search, Sparkles, Tria
 import { toast } from 'sonner'
 import { Button } from '../ui/button'
 import { Input, Textarea } from '../ui/input'
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../ui/dialog'
-import { api, modelSourceLabel, preferredModel, type Snapshot, type Task } from '@/lib/client'
+import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from '../ui/dialog'
+import { api, modelSourceLabel, preferredModel, type ImageFailure, type Snapshot, type Task } from '@/lib/client'
 import { cn } from '@/lib/utils'
 import { formatDuration, taskTiming } from '@/lib/timing'
 import { EmptyArt, Field, ForceCancelDialog, Status, Tabs, short, time } from './shared'
@@ -50,6 +50,41 @@ export function TaskTable({ tasks, openTask, now, selection }: { tasks: Task[]; 
   </div></div>
 }
 
+const failureStages = { generation: '生成失败', upload: '上传失败', reupload: '补传失败', restart: '生成中断' }
+
+function FailureLog({ failures, openTask }: { failures: ImageFailure[]; openTask: (id: string) => void }) {
+  const [open, setOpen] = useState(false)
+  return <Dialog open={open} onOpenChange={setOpen}>
+    <DialogTrigger asChild><Button size="sm" variant="outline"><TriangleAlert />失败日志</Button></DialogTrigger>
+    <DialogContent className="!max-w-[680px]">
+      <DialogTitle className="text-lg font-semibold">失败日志</DialogTitle>
+      <DialogDescription className="mt-2 text-[13px] leading-5 text-muted-foreground">
+        保留最近 10 次图片失败记录，重试后仍可查看。生成耗时包含参考图处理。
+      </DialogDescription>
+      {failures.length === 0 ? <p className="py-12 text-center text-sm text-muted-foreground">暂无失败记录</p> :
+        <ol className="mt-4 divide-y border-t">
+          {failures.map(entry => <li key={entry.id} className="space-y-2 py-4 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="pill red">{failureStages[entry.stage]}</span>
+              <span className="text-[13px] font-medium">{entry.reason}</span>
+              <span className="ml-auto tabular-nums text-muted-foreground">{new Date(entry.failed_at).toLocaleString('zh-CN', { hour12: false })}</span>
+            </div>
+            <p className="break-all text-soft">{modelSourceLabel(entry.source)} · {entry.model} · 第 {entry.position + 1} 张 · 第 {entry.attempts} 次生成</p>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 tabular-nums text-muted-foreground">
+              <span>排队 {formatDuration(entry.waiting_ms)}</span>
+              <span>生成 {formatDuration(entry.generation_ms)}</span>
+              <span>上传 {formatDuration(entry.upload_ms)}</span>
+              <button type="button" className="ml-auto flex items-center gap-1 text-accent-text hover:underline" title={entry.task_id}
+                onClick={() => { setOpen(false); openTask(entry.task_id) }}>
+                查看任务 <span className="font-mono">{short(entry.task_id)}</span><ChevronRight size={13} />
+              </button>
+            </div>
+          </li>)}
+        </ol>}
+    </DialogContent>
+  </Dialog>
+}
+
 export function Tasks({ data, create, openTask, forceCancel }: { data: Snapshot; create: () => void; openTask: (id: string) => void; forceCancel: (ids: string[]) => Promise<boolean> }) {
   const [filter, setFilter] = useState<Filter>('all'), [query, setQuery] = useState('')
   const [selected, setSelected] = useState(new Set<string>()), [confirmIds, setConfirmIds] = useState<string[]>([])
@@ -73,6 +108,7 @@ export function Tasks({ data, create, openTask, forceCancel }: { data: Snapshot;
       <Tabs label="按状态筛选任务" value={filter} onChange={value => { setFilter(value); setSelected(new Set()) }} items={[{ key: 'all', label: '全部', count: tasks.length }, { key: 'active', label: '进行中', count: count('active') }, { key: 'success', label: '已完成', count: count('success') }, { key: 'failed', label: '有失败', count: count('failed'), alert: true }]} />
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative"><Search size={14} className="absolute left-2.5 top-2 text-faint" /><Input aria-label="搜索任务" placeholder="搜索提示词、任务 ID 或模型" className="h-8 w-64 pl-8 text-[13px]" value={query} onChange={e => { setQuery(e.target.value); setSelected(new Set()) }} /></div>
+        <FailureLog failures={data.recentFailures} openTask={openTask} />
         <Button size="sm" variant="outline" disabled={!selectedIds.length} onClick={() => setConfirmIds(selectedIds)}>强制取消{selectedIds.length ? `（${selectedIds.length}）` : ''}</Button>
       </div>
     </div>
