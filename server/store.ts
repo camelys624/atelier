@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite'
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { failureReason } from './failure-reason'
 
 process.umask(0o077)
 export const dataDir = resolve(process.env.DATA_DIR || './data')
@@ -66,6 +67,11 @@ CREATE TABLE IF NOT EXISTS images (
 );
 CREATE INDEX IF NOT EXISTS idx_images_queue ON images(status,task_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner,created);
+CREATE TABLE IF NOT EXISTS image_failures (
+ id INTEGER PRIMARY KEY, failed_at INTEGER NOT NULL, task_id TEXT NOT NULL, image_id TEXT NOT NULL,
+ position INTEGER NOT NULL, attempts INTEGER NOT NULL, model TEXT NOT NULL, source TEXT NOT NULL,
+ stage TEXT NOT NULL, reason TEXT NOT NULL, waiting_ms INTEGER, generation_ms INTEGER, upload_ms INTEGER
+);
 `)
 // Existing queues keep their original settings when upgrading an installed service.
 const taskColumns = new Set(db.query<{ name: string }, []>('PRAGMA table_info(tasks)').all().map(column => column.name))
@@ -124,10 +130,34 @@ export function publicTask(task: Task) {
   const rows = taskImages(task.id)
   return { ...task, refs: JSON.parse(task.refs), demo: !!task.demo, completed: rows.filter(i => i.status === 'success').length, failed: rows.filter(i => i.status === 'error').length, active: rows.filter(i => ['generating', 'uploading'].includes(i.status)).length, images: rows.map(({ local_path, ...row }) => row) }
 }
+type FailureStage = 'generation' | 'upload' | 'reupload' | 'restart'
+
+// Snapshot the attempt before a retry can clear its error and reset its timestamps.
+export const failImage = db.transaction((imageId: string, message: string, stage: FailureStage, uploadStarted?: number) => {
+  const failedAt = Date.now()
+  const status = stage === 'upload' || stage === 'reupload' ? 'uploading' : 'generating'
+  const image = db.query<ImageRow, [string, number, string, string]>(
+    "UPDATE images SET status='error',error=?,finished=? WHERE id=? AND status=? RETURNING *"
+  ).get(message, failedAt, imageId, status)
+  if (!image) return // A cancelled image must not be logged by a late rejection.
+  const task = getTask(image.task_id)!
+  if (task.demo) return
+  const elapsed = (start: number | null, end: number | null) => start != null && end != null ? Math.max(0, end - start) : null
+  const waiting = stage === 'reupload' ? null : elapsed(image.queued_at, image.started)
+  const generation = stage === 'generation' || stage === 'upload' ? elapsed(image.started, uploadStarted ?? failedAt) : null
+  db.run(`INSERT INTO image_failures(failed_at,task_id,image_id,position,attempts,model,source,stage,reason,waiting_ms,generation_ms,upload_ms)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, [failedAt, task.id, image.id, image.position, image.attempts, task.model, task.source,
+    stage, failureReason(message), waiting, generation, elapsed(uploadStarted ?? null, failedAt)])
+  // Sequence order also breaks ties when several images fail in the same millisecond.
+  db.run('DELETE FROM image_failures WHERE id <= (SELECT id FROM image_failures ORDER BY id DESC LIMIT 1 OFFSET 10)')
+})
+export const recentFailures = () => db.query('SELECT * FROM image_failures ORDER BY id DESC LIMIT 10').all()
+
 export function recoverInterruptedTasks() {
   db.run('UPDATE accounts SET inflight=0')
   db.run("UPDATE images SET status='uploading',error='服务重启，等待重传' WHERE status IN ('generating','uploading') AND local_path IS NOT NULL")
-  db.run("UPDATE images SET status='error',error='服务重启，生成结果未知。请确认上游后手动重试，避免重复生成。',finished=? WHERE status='generating' AND local_path IS NULL", [Date.now()])
+  const interrupted = db.query<{ id: string }, []>("SELECT id FROM images WHERE status='generating' AND local_path IS NULL ORDER BY rowid").all()
+  for (const image of interrupted) failImage(image.id, '服务重启，生成结果未知。请确认上游后手动重试，避免重复生成。', 'restart')
   db.run("UPDATE tasks SET status='queued' WHERE status='running'")
   db.run('DELETE FROM sessions WHERE expires<?', [Date.now()])
 }

@@ -1,4 +1,4 @@
-import { db, accounts, adminKey, equal, hash, id, seal, settings, publicSettings, saveSettings, publicAccount, getAccount, getTask, publicTask, taskImages, unseal, type Task, type Settings, type ImageRow } from './store'
+import { db, accounts, adminKey, equal, hash, id, seal, settings, publicSettings, saveSettings, publicAccount, getAccount, getTask, publicTask, taskImages, recentFailures, unseal, type Task, type Settings, type ImageRow } from './store'
 import { refreshAccount, safeError } from './adapter'
 import { submitTask, taskFingerprint, retryTask, pump, baseUrl, forceCancelTasks, forceCancellableTaskIds, isForceCancellable } from './scheduler'
 import { imageUrl, imageBase64, testOss } from './storage'
@@ -145,7 +145,7 @@ export async function handleApi(request: Request): Promise<Response> {
       const hourly = db.query("SELECT CAST(images.finished/3600000 AS INTEGER)*3600000 AS hour,COUNT(*) AS count FROM images JOIN tasks ON tasks.id=images.task_id WHERE tasks.demo=0 AND images.status='success' AND images.finished>? GROUP BY hour ORDER BY hour").all(Date.now() - 24 * 3600_000)
       const configuredModels = modelList(true)
       const [tasks, olderTasks] = await Promise.all([Promise.all(allTasks.map(serialize)), Promise.all(olderActiveTasks.map(serialize))])
-      return json({ accounts: allAccounts.map(publicAccount), tasks, olderActiveTasks: olderTasks, keys, settings: publicSettings(), counts: Object.fromEntries(counts.map(r => [r.status, r.count])), delivered: Object.fromEntries(delivered.map(r => [r.status, r.count])), hourly, models: configuredModels.filter(model => model.enabled), configuredModels, responsesModel: modelConfiguration().responsesModel, serverTime: Date.now(), baseUrl: baseUrl() })
+      return json({ accounts: allAccounts.map(publicAccount), tasks, olderActiveTasks: olderTasks, recentFailures: recentFailures(), keys, settings: publicSettings(), counts: Object.fromEntries(counts.map(r => [r.status, r.count])), delivered: Object.fromEntries(delivered.map(r => [r.status, r.count])), hourly, models: configuredModels.filter(model => model.enabled), configuredModels, responsesModel: modelConfiguration().responsesModel, serverTime: Date.now(), baseUrl: baseUrl() })
     }
     if (path === '/api/tasks/force-cancel' && request.method === 'POST') {
       const taskIds = (await body(request))?.task_ids
