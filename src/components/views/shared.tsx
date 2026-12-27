@@ -11,6 +11,13 @@ export const statuses: Record<string, { text: string; color: string }> = { ready
 export const time = (n: number | null) => n ? new Date(n).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '—'
 export const short = (s: string) => s.slice(-8)
 
+export function TaskThumbnail({ id, cover = false, alt = '' }: { id?: string; cover?: boolean; alt?: string }) {
+  const [failed, setFailed] = useState<string>()
+  if (!id || failed === id) return <ImageIcon className="m-auto text-faint" size={cover ? 14 : 24} strokeWidth={1.5} />
+  return <img src={`/api/images/${id}/${cover ? 'cover' : 'thumbnail'}`} alt={alt} className="size-full object-cover"
+    loading="lazy" decoding="async" onError={() => setFailed(id)} />
+}
+
 export function Status({ value }: { value: string }) {
   const status = statuses[value] || { text: value, color: '' }
   return <span className={cn('pill', status.color)}><span className="size-1.5 rounded-full bg-current" />{status.text}</span>

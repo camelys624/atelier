@@ -1,7 +1,7 @@
 import { db, accounts, adminKey, equal, hash, id, seal, settings, publicSettings, saveSettings, publicAccount, getAccount, getTask, publicTask, taskImages, recentFailures, unseal, type Task, type Settings, type ImageRow } from './store'
 import { refreshAccount, safeError } from './adapter'
 import { submitTask, taskFingerprint, retryTask, pump, baseUrl, forceCancelTasks, forceCancellableTaskIds, isForceCancellable } from './scheduler'
-import { imageUrl, imageBase64, testOss } from './storage'
+import { imageUrl, imageBase64, imageThumbnail, testOss } from './storage'
 import { validateImageUrl } from './network'
 import { normalizeAccount, saveAccount } from './accounts'
 import { deviceAuth, DeviceAuthError } from './device-auth'
@@ -51,8 +51,8 @@ function checkOrigin(request: Request) {
   if (process.env.NODE_ENV !== 'production') { const port = process.env.DEV_WEB_PORT || '5173'; allowed.add(`http://127.0.0.1:${port}`); allowed.add(`http://localhost:${port}`) }
   if (origin && !allowed.has(origin)) throw new HttpError(403, '请求来源不被允许')
 }
-async function serialize(task: Task) {
-  const data = publicTask(task)
+async function serialize(task: Task, hideExpired = false) {
+  const data = publicTask(task, hideExpired)
   for (const image of data.images) if (image.status === 'success') image.url = await imageUrl(image)
   return { ...data, forceCancellable: data.images.some(isForceCancellable) }
 }
@@ -118,6 +118,16 @@ export async function handleApi(request: Request): Promise<Response> {
     const who = identity(request)
     if (path === '/api/auth/session') return json({ admin: who.admin })
     if (path.startsWith('/api/') && !who.admin) throw new HttpError(403, '需要管理员权限')
+    const thumbnail = path.match(/^\/api\/images\/(img_[a-f0-9]{24})\/(cover|thumbnail)$/)
+    if (thumbnail && request.method === 'GET') {
+      const image = db.query<ImageRow, [string]>("SELECT * FROM images WHERE id=? AND status='success'").get(thumbnail[1])
+      if (!image) throw new HttpError(404, '图片不存在')
+      const blob = await imageThumbnail(image, thumbnail[2] === 'cover' ? 96 : 320)
+      return new Response(blob, { headers: {
+        'Cache-Control': 'private, max-age=3600', 'Vary': 'Cookie, Authorization',
+        'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox",
+      } })
+    }
     const authorizationOwner = hash(who.cookie || request.headers.get('authorization') || who.owner)
     if (path === '/api/accounts/authorize' && request.method === 'POST') {
       const input = await body(request)
@@ -144,7 +154,8 @@ export async function handleApi(request: Request): Promise<Response> {
       const delivered = db.query<{ status: string; count: number }, []>("SELECT images.status,COUNT(*) AS count FROM images JOIN tasks ON tasks.id=images.task_id WHERE tasks.demo=0 AND images.status IN ('success','error') GROUP BY images.status").all()
       const hourly = db.query("SELECT CAST(images.finished/3600000 AS INTEGER)*3600000 AS hour,COUNT(*) AS count FROM images JOIN tasks ON tasks.id=images.task_id WHERE tasks.demo=0 AND images.status='success' AND images.finished>? GROUP BY hour ORDER BY hour").all(Date.now() - 24 * 3600_000)
       const configuredModels = modelList(true)
-      const [tasks, olderTasks] = await Promise.all([Promise.all(allTasks.map(serialize)), Promise.all(olderActiveTasks.map(serialize))])
+      const adminTask = (task: Task) => serialize(task, true)
+      const [tasks, olderTasks] = await Promise.all([Promise.all(allTasks.map(adminTask)), Promise.all(olderActiveTasks.map(adminTask))])
       return json({ accounts: allAccounts.map(publicAccount), tasks, olderActiveTasks: olderTasks, recentFailures: recentFailures(), keys, settings: publicSettings(), counts: Object.fromEntries(counts.map(r => [r.status, r.count])), delivered: Object.fromEntries(delivered.map(r => [r.status, r.count])), hourly, models: configuredModels.filter(model => model.enabled), configuredModels, responsesModel: modelConfiguration().responsesModel, serverTime: Date.now(), baseUrl: baseUrl() })
     }
     if (path === '/api/tasks/force-cancel' && request.method === 'POST') {
@@ -240,7 +251,7 @@ export async function handleApi(request: Request): Promise<Response> {
     if (['/api/tasks', '/v1/image-tasks', '/v1/images/generations', '/v1/images/edits'].includes(path) && request.method === 'POST') {
       const input = await imageBody(request, body)
       const task = await createTask(request, input, who)
-      if (path.startsWith('/api/') || path === '/v1/image-tasks' || input.async === true) return json(await serialize(task), 202)
+      if (path.startsWith('/api/') || path === '/v1/image-tasks' || input.async === true) return json(await serialize(task, path.startsWith('/api/')), 202)
       // The standard synchronous endpoint is bounded; its task continues if the caller disconnects.
       const deadline = Date.now() + 180_000
       while (Date.now() < deadline) {
@@ -268,7 +279,7 @@ export async function handleApi(request: Request): Promise<Response> {
     const taskMatch = path.match(/^\/(?:api\/tasks|v1\/image-tasks)\/([^/]+)(?:\/(retry|cancel))?$/)
     if (taskMatch) {
       const task = ownedTask(taskMatch[1], who)
-      if (request.method === 'GET') return json(await serialize(task))
+      if (request.method === 'GET') return json(await serialize(task, path.startsWith('/api/')))
       if (request.method === 'POST' && taskMatch[2] === 'retry') { retryTask(task.id); return json({ ok: true }) }
       if (request.method === 'POST' && taskMatch[2] === 'cancel') {
         db.run("UPDATE images SET status='cancelled',finished=? WHERE task_id=? AND status='queued'", [Date.now(), task.id])

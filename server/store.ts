@@ -126,9 +126,9 @@ export const accounts = () => db.query<Account, []>('SELECT * FROM accounts ORDE
 export const getAccount = (value: string) => db.query<Account, [string]>('SELECT * FROM accounts WHERE id=?').get(value)
 export const getTask = (value: string) => db.query<Task, [string]>('SELECT * FROM tasks WHERE id=?').get(value)
 export const taskImages = (taskId: string) => db.query<ImageRow, [string]>('SELECT * FROM images WHERE task_id=? ORDER BY position').all(taskId)
-export function publicTask(task: Task) {
+export function publicTask(task: Task, hideExpired = false) {
   const rows = taskImages(task.id)
-  return { ...task, refs: JSON.parse(task.refs), demo: !!task.demo, completed: rows.filter(i => i.status === 'success').length, failed: rows.filter(i => i.status === 'error').length, active: rows.filter(i => ['generating', 'uploading'].includes(i.status)).length, images: rows.map(({ local_path, ...row }) => row) }
+  return { ...task, refs: JSON.parse(task.refs), demo: !!task.demo, completed: rows.filter(i => i.status === 'success').length, failed: rows.filter(i => i.status === 'error').length, active: rows.filter(i => ['generating', 'uploading'].includes(i.status)).length, images: rows.map(({ local_path, ...row }) => hideExpired && !local_path && !row.object_key ? { ...row, url: null } : row) }
 }
 type FailureStage = 'generation' | 'upload' | 'reupload' | 'restart'
 

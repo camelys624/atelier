@@ -5,7 +5,7 @@ import { db, dataDir } from './store'
 // The server disk is small: generated results and uploaded references stay only long enough for callers to
 // fetch them. Task rows are kept so history stays visible; an expired result simply has no file any more.
 const HOUR = 3_600_000
-export const retentionHours = () => Math.min(24 * 30, Math.max(1, Number(process.env.IMAGE_RETENTION_HOURS) || 24))
+export const retentionHours = () => Math.min(24 * 30, Math.max(1, Number(process.env.IMAGE_RETENTION_HOURS) || 1))
 
 async function removeOld(path: string, cutoff: number) {
   try {
