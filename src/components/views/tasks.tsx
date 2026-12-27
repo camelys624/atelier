@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ChevronRight, Image as ImageIcon, Loader2, Plus, Search, Sparkles, TriangleAlert } from 'lucide-react'
+import { ChevronRight, Loader2, Plus, Search, Sparkles, TriangleAlert } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '../ui/button'
 import { Input, Textarea } from '../ui/input'
@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } 
 import { api, modelSourceLabel, preferredModel, type ImageFailure, type Snapshot, type Task } from '@/lib/client'
 import { cn } from '@/lib/utils'
 import { formatDuration, taskTiming } from '@/lib/timing'
-import { EmptyArt, Field, ForceCancelDialog, Status, Tabs, short, time } from './shared'
+import { EmptyArt, Field, ForceCancelDialog, Status, Tabs, TaskThumbnail, short, time } from './shared'
 
 const columns = 'grid-cols-[minmax(220px,1fr)_92px_150px_96px_84px_14px]'
 const filters = { all: () => true, active: (t: Task) => t.forceCancellable, success: (t: Task) => t.status === 'success', failed: (t: Task) => ['error', 'partial'].includes(t.status) || t.failed > 0 }
@@ -23,12 +23,12 @@ export function TaskTable({ tasks, openTask, now, selection }: { tasks: Task[]; 
       <div className={cn('grid gap-3', columns)}><span>任务</span><span>状态</span><span>图片</span><span title="从提交到结束，包含排队等待">总耗时</span><span>创建时间</span><span /></div>
     </div>
     {tasks.map(task => {
-      const timing = taskTiming(task, now), cover = task.images.find(i => i.url)?.url
+      const timing = taskTiming(task, now), cover = task.images.find(i => i.status === 'success' && i.url)
       return <div key={task.id} className={cn('task-row', rowColumns)}>
         {selection && (task.forceCancellable ? <input type="checkbox" className="size-4 accent-accent" aria-label={`选中任务 ${short(task.id)}`} checked={selection.selected.has(task.id)} onChange={() => selection.toggle(task.id)} /> : <span aria-hidden />)}
         <button type="button" onClick={() => openTask(task.id)} className={cn('grid w-full items-center gap-3 text-left', columns)}>
           <div className="flex min-w-0 items-center gap-2.5">
-            <span className="flex size-[30px] shrink-0 items-center justify-center overflow-hidden rounded-[5px] bg-muted text-faint">{cover ? <img src={cover} className="size-full object-cover" alt="" loading="lazy" /> : <ImageIcon size={14} strokeWidth={1.5} />}</span>
+            <span className="flex size-[30px] shrink-0 items-center justify-center overflow-hidden rounded-[5px] bg-muted text-faint"><TaskThumbnail id={cover?.id} cover /></span>
             <div className="min-w-0">
               <p className="truncate text-[13px]">{task.prompt}</p>
               <p className="truncate font-mono text-[11px] text-muted-foreground">{task.demo && <span className="mr-1.5 rounded bg-warn-soft px-1 font-sans text-warn-ink">演示</span>}{short(task.id)} · {task.model}</p>

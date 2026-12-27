@@ -14,7 +14,7 @@ services:
       PYTHON_BIN: python3
       DATA_DIR: /app/data
       CODEX_OAUTH_CLIENT_ID: ${CODEX_OAUTH_CLIENT_ID:-app_EMoamEEZ73f0CkXaXp7hrann}
-      IMAGE_RETENTION_HOURS: ${IMAGE_RETENTION_HOURS:-24}
+      IMAGE_RETENTION_HOURS: ${IMAGE_RETENTION_HOURS:-1}
     volumes:
       - atelier_data:/app/data
     stop_grace_period: 30s

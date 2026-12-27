@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { db, dataDir, settings, accounts, getAccount, getTask, taskImages, failImage, id, hash, type Account, type ImageRow, type Task } from './store'
 import { AdapterTimeoutError, generateImage, refreshAccount, safeError } from './adapter'
 import { fetchReference } from './network'
-import { persistImage, cleanupUploadedFile } from './storage'
+import { persistImage, cleanupUploadedFile, demoPalette } from './storage'
 import { accountSource, isUploadedReference, uploadedReferenceFile } from './image-input'
 import { CODEX_IMAGE_PLANS, needsAccountRefresh } from './account-policy'
 import { modelConfiguration } from './image-models'
@@ -77,8 +77,7 @@ export function claimImage(): { image: ImageRow; task: Task; account: Account | 
   }).immediate()
 }
 async function demoImage(imageId: string, index: number) {
-  const palettes = [['#e8e1d6', '#b58f6d', '#4d5b4b'], ['#dce5dc', '#96ad99', '#2d4a40'], ['#ece0dc', '#c0876e', '#4a3935'], ['#dce2ed', '#8d9bb3', '#333c4c']]
-  const p = palettes[index % palettes.length]
+  const p = demoPalette(index)
   const path = resolve(dataDir, 'spool', `${imageId}.svg`)
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 1100"><defs><linearGradient id="a" x2="1" y2="1"><stop stop-color="${p[0]}"/><stop offset="1" stop-color="${p[1]}"/></linearGradient><filter id="s"><feGaussianBlur stdDeviation="20"/></filter></defs><rect width="900" height="1100" fill="url(#a)"/><circle cx="690" cy="280" r="225" fill="${p[0]}" opacity=".65"/><ellipse cx="450" cy="880" rx="235" ry="35" fill="${p[2]}" opacity=".2" filter="url(#s)"/><rect x="300" y="360" width="300" height="480" rx="130" fill="${p[2]}"/><rect x="338" y="480" width="224" height="200" rx="4" fill="${p[0]}"/><text x="450" y="570" text-anchor="middle" fill="${p[2]}" font-family="serif" font-size="40" letter-spacing="7">ATELIER</text><text x="450" y="610" text-anchor="middle" fill="${p[2]}" font-family="sans-serif" font-size="13" letter-spacing="4">IMAGE SERVICE</text><text x="50" y="1035" fill="${p[2]}" font-family="sans-serif" font-size="17" opacity=".65">LOCAL DEMO · ${String(index + 1).padStart(2, '0')} / SYNTHETIC PREVIEW</text></svg>`
   await Bun.sleep(650 + (index % 3) * 250)

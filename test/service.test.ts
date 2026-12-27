@@ -21,7 +21,7 @@ const { MAX_UPLOAD_BYTES, referencePath, uploadedReference, saveReferences, norm
 const { imageBase64 } = await import('../server/storage')
 const { AdapterTimeoutError, bridge, refreshAccount, stopAdapters, adapterStats } = await import('../server/adapter')
 const { canRunSource, needsAccountRefresh } = await import('../server/account-policy')
-const { cleanupImages } = await import('../server/retention')
+const { cleanupImages, retentionHours } = await import('../server/retention')
 const { db, defaults, seal, unseal, getTask, taskImages, saveSettings } = store
 const admin = { Authorization: `Bearer ${process.env.ADMIN_KEY}` }
 function request(path: string, body?: any, headers: Record<string, string> = admin, method?: string) {
@@ -745,17 +745,76 @@ describe('image edit SDK compatibility', () => {
   })
 })
 
+describe('admin task thumbnails', () => {
+  const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
+  test('serves bounded WebP previews only to admins and hides cleaned local results in the console', async () => {
+    const t = task('admin', 1), image = taskImages(t.id)[0]
+    const path = join(temporary, 'spool', image.id), url = `/media/${image.id}`, route = `/api/images/${image.id}`
+    await new Bun.Image(pixel).resize(640, 320).png().write(path)
+    expect((await request(route + '/cover')).status).toBe(404)
+    db.run("UPDATE images SET status='success',local_path=?,url=?,finished=? WHERE id=?", [path, url, Date.now(), image.id])
+    expect((await request(route + '/cover', undefined, {})).status).toBe(401)
+    const { key } = await (await request('/api/keys', { name: 'business' })).json()
+    expect((await request(route + '/cover', undefined, { Authorization: `Bearer ${key}` })).status).toBe(403)
+    for (const [variant, width] of [['cover', 96], ['thumbnail', 320]] as const) {
+      const response = await request(route + '/' + variant)
+      expect(response.status).toBe(200)
+      expect(response.headers.get('cache-control')).toContain('private')
+      expect(response.headers.get('content-type')).toBe('image/webp')
+      expect(await new Bun.Image(await response.arrayBuffer()).metadata()).toMatchObject({ format: 'webp', width, height: width / 2 })
+    }
+    expect((await (await request('/api/bootstrap')).json()).tasks[0].images[0].url).toBe(url)
+    expect(await new Bun.Image(path).metadata()).toMatchObject({ format: 'png', width: 640 })
+    db.run('UPDATE images SET finished=0 WHERE id=?', [image.id])
+    await cleanupImages()
+    expect((await request(route + '/thumbnail')).status).toBe(404)
+    expect((await (await request('/api/bootstrap')).json()).tasks[0].images[0].url).toBeNull()
+    expect((await (await request('/api/tasks/' + t.id)).json()).images[0].url).toBeNull()
+    expect((await (await request('/v1/image-tasks/' + t.id)).json()).images[0].url).toBe(url)
+  })
+  test('requests resized OSS data and never forwards an unprocessed full image', async () => {
+    saveSettings({ ...defaults, storage: 'oss', oss: { ...defaults.oss, region: 'oss-cn-hangzhou', bucket: 'disposable-test-bucket', accessKeyId: 'test-only-access-key', accessKeySecret: 'test-only-secret' } })
+    const image = taskImages(task('admin', 1).id)[0], key = 'atelier/task/image.png'
+    db.run("UPDATE images SET status='success',object_key=? WHERE id=?", [key, image.id])
+    const small = await new Bun.Image(pixel).resize(96, 48).webp().buffer()
+    const large = await new Bun.Image(pixel).resize(640, 320).webp().buffer()
+    const get = spyOn(OSS.prototype, 'get').mockResolvedValueOnce({ content: small } as any).mockResolvedValueOnce({ content: large } as any)
+    try {
+      const route = `/api/images/${image.id}/cover`
+      const response = await request(route)
+      expect(response.status).toBe(200)
+      expect(small.equals(Buffer.from(await response.arrayBuffer()))).toBe(true)
+      expect(get).toHaveBeenCalledWith(key, null, expect.objectContaining({ process: expect.stringContaining('resize,m_lfit,w_96,h_96') }))
+      expect((await request(route)).status).toBe(502)
+      expect(get).toHaveBeenCalledTimes(2)
+    } finally { get.mockRestore() }
+  })
+})
+
 describe('image retention', () => {
   const hours = (n: number) => n * 3_600_000
   const file = (path: string, ageHours: number) => { mkdirSync(join(path, '..'), { recursive: true }); writeFileSync(path, 'image-bytes'); const at = new Date(Date.now() - hours(ageHours)); utimesSync(path, at, at); return path }
+  test('defaults to one hour and respects explicit retention settings', () => {
+    const previous = process.env.IMAGE_RETENTION_HOURS
+    try {
+      delete process.env.IMAGE_RETENTION_HOURS
+      expect(retentionHours()).toBe(1)
+      process.env.IMAGE_RETENTION_HOURS = '24'
+      expect(retentionHours()).toBe(24)
+    } finally {
+      if (previous === undefined) delete process.env.IMAGE_RETENTION_HOURS
+      else process.env.IMAGE_RETENTION_HOURS = previous
+    }
+  })
   test('deletes results, leftovers and unused references older than the retention window', async () => {
+    const expired = retentionHours() + 0.1, recent = retentionHours() - 0.1
     const spool = join(temporary, 'spool'), references = join(temporary, 'references')
     const [old, fresh, live] = [task('admin', 1), task('admin', 1), task('admin', 1)].map(t => taskImages(t.id)[0])
-    db.run("UPDATE images SET status='success',local_path=?,finished=? WHERE id=?", [file(join(spool, 'old.png'), 30), Date.now() - hours(30), old.id])
-    db.run("UPDATE images SET status='success',local_path=?,finished=? WHERE id=?", [file(join(spool, 'fresh.png'), 1), Date.now() - hours(1), fresh.id])
-    db.run("UPDATE images SET status='uploading',local_path=? WHERE id=?", [file(join(spool, 'live.png'), 30), live.id])
-    const orphan = file(join(spool, 'img_x.1.ref0'), 30), recentOrphan = file(join(spool, 'img_y.1.ref0'), 1)
-    const unused = file(join(references, 'a'.repeat(64)), 30), needed = file(join(references, 'b'.repeat(64)), 30)
+    db.run("UPDATE images SET status='success',local_path=?,finished=? WHERE id=?", [file(join(spool, 'old.png'), expired), Date.now() - hours(expired), old.id])
+    db.run("UPDATE images SET status='success',local_path=?,finished=? WHERE id=?", [file(join(spool, 'fresh.png'), recent), Date.now() - hours(recent), fresh.id])
+    db.run("UPDATE images SET status='uploading',local_path=? WHERE id=?", [file(join(spool, 'live.png'), expired), live.id])
+    const orphan = file(join(spool, 'img_x.1.ref0'), expired), recentOrphan = file(join(spool, 'img_y.1.ref0'), recent)
+    const unused = file(join(references, 'a'.repeat(64)), expired), needed = file(join(references, 'b'.repeat(64)), expired)
     scheduler.submitTask({ owner: 'admin', prompt: 'p', model: 'gpt-image-2', n: 1, refs: [`upload:${'b'.repeat(64)}`] })
 
     const removed = await cleanupImages()

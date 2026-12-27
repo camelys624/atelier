@@ -2,7 +2,8 @@ import OSS from 'ali-oss'
 import { resolve } from 'node:path'
 import { stat, unlink } from 'node:fs/promises'
 import { settings, type ImageRow } from './store'
-import { withImageTransfer } from './image-transfers'
+import { HttpError } from './http'
+import { withImageTransfer, withThumbnail } from './image-transfers'
 
 export function ossClient() {
   const s = settings(), o = s.oss
@@ -31,6 +32,43 @@ export async function imageUrl(image: Pick<ImageRow, 'url' | 'object_key'>) {
   if (!image.object_key || s.storage !== 'oss' || s.publicBaseUrl) return image.url
   return ossClient().signatureUrl(image.object_key, { expires: s.oss.urlExpiry })
 }
+export function demoPalette(index: number) {
+  const palettes = [['#e8e1d6', '#b58f6d', '#4d5b4b'], ['#dce5dc', '#96ad99', '#2d4a40'], ['#ece0dc', '#c0876e', '#4a3935'], ['#dce2ed', '#8d9bb3', '#333c4c']]
+  return palettes[index % palettes.length]
+}
+
+export async function imageThumbnail(image: ImageRow, size: 96 | 320): Promise<Blob> {
+  if (image.object_key) {
+    const key = image.object_key
+    // Request a processed object directly, without fetching a stored URL or exposing a rotating signature.
+    return withThumbnail(async () => {
+      try {
+        const process = `image/resize,m_lfit,w_${size},h_${size},limit_1/format,webp/quality,q_75`
+        const { content } = await ossClient().get(key, null, { process, timeout: 10_000 })
+        const bytes = Buffer.from(content)
+        const meta = await new Bun.Image(bytes).metadata()
+        if (meta.format !== 'webp' || Math.max(meta.width, meta.height) > size) throw new Error('未返回缩略图')
+        return new Blob([bytes], { type: 'image/webp' })
+      } catch { throw new HttpError(502, 'OSS 缩略图不可用') }
+    })
+  }
+  if (!image.local_path) throw new HttpError(404, '本地图片已清理')
+  const file = Bun.file(image.local_path)
+  if (!await file.exists()) throw new HttpError(404, '本地图片已清理')
+  if (image.mime === 'image/svg+xml') {
+    // The local demo uses a fixed SVG. Render a small facsimile without serving the source SVG.
+    const [light, dark, bottle] = demoPalette(image.position)
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(size * 9 / 11)}" height="${size}" viewBox="0 0 90 110"><rect width="90" height="110" fill="${dark}"/><circle cx="69" cy="28" r="22" fill="${light}"/><rect x="30" y="36" width="30" height="48" rx="13" fill="${bottle}"/><rect x="34" y="48" width="22" height="20" fill="${light}"/></svg>`
+    return new Blob([svg], { type: 'image/svg+xml' })
+  }
+  return withThumbnail(async () => {
+    try {
+      return await new Bun.Image(file, { maxPixels: 4096 * 4096 })
+        .resize(size, size, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 75 }).blob()
+    } catch { throw new HttpError(422, '无法生成缩略图') }
+  })
+}
+
 export async function imageBase64(image: Pick<ImageRow, 'local_path' | 'object_key'>) {
   // Read the stored object directly; never fetch a caller-controlled result URL.
   if (image.object_key) {
